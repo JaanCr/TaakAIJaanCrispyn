@@ -69,6 +69,7 @@ def build_features(metadata, eeg_folder, is_train=True):
         if (i + 1) % 200 == 0:
             print(f"  Extracted {i + 1}/{len(metadata)} recordings")
     return np.vstack(X)
+    return np.vstack(X)
 
 
 def align_probabilities(model, X, n_classes=6):
@@ -131,3 +132,34 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
+
+"""
+ANALYSE VAN DEZE CODE
+
+Er zijn 6 doelen  / targets  meegegeven, dit zijn onder andere ook degene die in het artikel staan.
+Seizure vote (SZ), LPD vote, GPD vote, LRDA vote, GRDA vote en dan nog eens other vote 
+Ook zijn er 10 kanalen meegegeven, dit zijn de "virtuele plaatsen" waar de metingen normaal zouden geburen
+
+Werking feature extractor:
+    .parquet file ingelezen met samplefrequentie van Fs = 200hz
+    Neemt een segment van 10s in het midden van de opname van 50 seconden
+    Berekent per kanaal enkele features:
+        Gemiddelde .mean, standaarddeviatie .std en piek-tot-piek amplitude .ptp
+    Berekent ook de energie van de verschillende banden (delta, theta, alpha, beta, zie eerste module van prof Blaschko) met PSD
+
+    Resultaat = feature vector van 10 kanalen en 7 features = 70 features per EEG segment
+
+Werking build features:
+    Pakt rij per rij uit de ingegeven data
+    Zoekt juiste bestand in de train eegs op basis van id
+    Kijkt naar welk stukje er geanalyseerd wordt van 10 s (offset)
+    Roept dan extract_feaatures op op deze data en voegt alles toe aan een grote matrix
+
+Werking allign_probabilities:
+    Zorgt ervoor dat er altijd 6 klassen zijn ookal worden er maar 5 ofzo gelezen in de data
+    
+
+"""
+################################################ MIJN CODE #################################################
+#Eerst de data anlyseren in apart bestand.
