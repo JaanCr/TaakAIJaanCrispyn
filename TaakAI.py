@@ -18,6 +18,8 @@ from scipy.signal import welch
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, log_loss
 from sklearn.model_selection import GroupShuffleSplit
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import accuracy_score
 
 TARGETS = ["seizure_vote", "lpd_vote", "gpd_vote", "lrda_vote", "grda_vote", "other_vote"]
 FS = 200
@@ -69,7 +71,6 @@ def build_features(metadata, eeg_folder, is_train=True):
         if (i + 1) % 200 == 0:
             print(f"  Extracted {i + 1}/{len(metadata)} recordings")
     return np.vstack(X)
-    return np.vstack(X)
 
 
 def align_probabilities(model, X, n_classes=6):
@@ -78,13 +79,20 @@ def align_probabilities(model, X, n_classes=6):
     p[:, model.classes_.astype(int)] = model.predict_proba(X)
     return np.clip(p, 1e-8, None) / np.clip(p, 1e-8, None).sum(axis=1, keepdims=True)
 
+def kl_div(y_true, y_pred):         #KL score, kan dan elders opgeroepen worden
+    y_true = np.clip(y_true, 1e-12, 1.0)
+    return np.mean(np.sum(y_true * (np.log(y_true) - np.log(y_pred)), axis=1))
+
+def to_probs(p):                    #zodat log() niet 0 kan zijn, niet nulle waarden worden amper aangepast  
+    p = np.clip(p, 1e-6, None)
+    return p / p.sum(axis=1, keepdims=True)
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser
     parser.add_argument("--data-dir", type=Path, default=Path("/kaggle/input/hms-harmful-brain-activity-classification"))
     parser.add_argument("--max-train", type=int, default=2000, help="Limit examples for a quick classroom run; 0 uses all rows")
     parser.add_argument("--submission", action="store_true", help="Also predict the provided test EEGs")
-    args = parser.parse_args()
+    args, _ = parser.parse_known_args(["--max-train", "200"])   #Error in kaggle oplossen, dit zorgt er voor dat bepaalde speciale karakters genegeerd worden
 
     train = pd.read_csv(args.data_dir / "train.csv")
     # Keep one annotated window per EEG for a fast, simple starting point.
@@ -104,6 +112,7 @@ def main():
     splitter = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
     idx_train, idx_val = next(splitter.split(X, hard_targets, groups=train["patient_id"]))
 
+    """
     model = RandomForestClassifier(
         n_estimators=150, min_samples_leaf=2, random_state=42, n_jobs=-1
     )
@@ -116,14 +125,28 @@ def main():
     y_true = np.clip(soft_targets[idx_val], 1e-12, 1.0)
     kl = np.mean(np.sum(y_true * (np.log(y_true) - np.log(val_prob)), axis=1))
     print(f"Validation KL divergence (soft expert votes): {kl:.4f}")
+    """
+
+    #Hier de prior toegevoegd om te zien of er verbetering is
+    prior = np.tile(soft_targets[idx_train].mean(axis=0), (len(idx_val), 1))
+    print(f"Prior KL: {kl_div(soft_targets[idx_val], prior):.4f}")
+
+    # Werken met randomregressor en uiteindelijk met soft targets, niet veel aangepast voor de rest
+    model = RandomForestRegressor(n_estimators=150, min_samples_leaf=10, random_state=42, n_jobs=-1)
+    model.fit(X[idx_train], soft_targets[idx_train])
+    val_prob = to_probs(model.predict(X[idx_val]))
+    val_pred = np.argmax(val_prob, axis=1)
+    print(f"Validation accuracy: {accuracy_score(hard_targets[idx_val], val_pred):.4f}")
+    print(f"Validation KL divergence (soft expert votes): {kl_div(soft_targets[idx_val], val_prob):.4f}")
+    
 
     if args.submission:
         print("Refitting on all selected training recordings...")
-        model.fit(X, hard_targets)
+        model.fit(X, soft_targets)
         test = pd.read_csv(args.data_dir / "test.csv")
         print("Extracting test EEG features...")
         X_test = build_features(test, args.data_dir / "test_eegs", is_train=False)
-        pred = align_probabilities(model, X_test)
+        pred = to_probs(model.predict(X_test))
         submission = pd.DataFrame(pred, columns=TARGETS)
         submission.insert(0, "eeg_id", test["eeg_id"].to_numpy())
         submission.to_csv("submission.csv", index=False)
@@ -132,34 +155,27 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
+
+
 
 """
-ANALYSE VAN DEZE CODE
+Eerste sessie: 
 
-Er zijn 6 doelen  / targets  meegegeven, dit zijn onder andere ook degene die in het artikel staan.
-Seizure vote (SZ), LPD vote, GPD vote, LRDA vote, GRDA vote en dan nog eens other vote 
-Ook zijn er 10 kanalen meegegeven, dit zijn de "virtuele plaatsen" waar de metingen normaal zouden geburen
+Allereerst een KL hulpfunctie definieren ipv die in de main te werken, dan kan deze elders opgeroepen worden
 
-Werking feature extractor:
-    .parquet file ingelezen met samplefrequentie van Fs = 200hz
-    Neemt een segment van 10s in het midden van de opname van 50 seconden
-    Berekent per kanaal enkele features:
-        Gemiddelde .mean, standaarddeviatie .std en piek-tot-piek amplitude .ptp
-    Berekent ook de energie van de verschillende banden (delta, theta, alpha, beta, zie eerste module van prof Blaschko) met PSD
+Verder wordt een prior / naive score toegevoegd om te zien of er verbetring is :)
+    Dit is een heel eenvoudige prior die ook in de baseline werdt gebruikt, deze zal werken op de zachte labels
 
-    Resultaat = feature vector van 10 kanalen en 7 features = 70 features per EEG segment
+Randomforest aanpassen, min_samples_leaf = 2
+    Uitleg min_samples_leaf van documentatie = 
+        The minimum number of samples required to be at a leaf node. 
+        A split point at any depth will only be considered if it leaves at least min_samples_leaf training samples in each of the left and right branches. 
+        This may have the effect of smoothing the model, especially in regression.
 
-Werking build features:
-    Pakt rij per rij uit de ingegeven data
-    Zoekt juiste bestand in de train eegs op basis van id
-    Kijkt naar welk stukje er geanalyseerd wordt van 10 s (offset)
-    Roept dan extract_feaatures op op deze data en voegt alles toe aan een grote matrix
+    Deze zal heel vaak 0 of 1 geven, grote fouten worden mega hard afgestraft door het Kl score ding.
+    Eerst wordt er gewerkt met een hoger aantal, dit een beetje testen en bekijken welke beter is
 
-Werking allign_probabilities:
-    Zorgt ervoor dat er altijd 6 klassen zijn ookal worden er maar 5 ofzo gelezen in de data
-    
+    RandomforestRegressor gebruiken met zelfde input, maar ander aantal leaves
+        + de soft targets gebruiken ipv de hard targets
 
 """
-################################################ MIJN CODE #################################################
-#Eerst de data anlyseren in apart bestand.

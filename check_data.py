@@ -41,10 +41,15 @@ Train csv heeft 106800 rijen, maar slechts 17089 unieke eeg ids en maar 1950 pat
     In de temlate code gebeurd dit: train = train.drop_duplicates(subset="eeg_id").reset_index(drop=True)
         ==> er worden dus maar 17089 rijen gebruikt voor de training, terwijl er 106800 rijen beschikbaar zijn. 
 
+    Elke rij in de data van train_csv met dezelfde patient is dus van dezelfde parquet van EEG / spectogram maar met een andere offset
+        Offset = het begin van de volgende 10 seconden van de datameting in train
+
 Labels:
     Gemiddeld 7.255496 stemmen, mediaan op 3 stemmingen en 25% bovenkwantiel op 13 stemmen (max op 28)
     ==> Er zijn dus veel rijen met weinig stemmen, en enkele rijen met veel stemmen ?
         REKENING MEE HOUDEN IN VERDERE ANALYSE
+
+    EEG parquet files niet altijd 50 seconden, maar soms langer (zie kaggle discussion)
 
 Targets: 
     Ongeveer elke target / label is evenveel voorgekomen qua stemmen (nog niet per patient geanalyseerd)
@@ -54,6 +59,11 @@ Deze specifieke parquet heeft geen NaN waarden, verdere analyse later als alle E
 Spectogram:
     400 kolommen (1tje = time), de kaggle pagina beschreef 4 regios er zijn dus 100 frequenties (eerste 0.59 en laatste 19,92 Hz) 
     300 rijeen , data op kaggle zegt 10 minuten = 600 seconden ==> spectrogram is dus per stappen van 2  seconden
+
+    Niet alle spectogrammen zijn 600 seconden, sommige langer (zie kaggle discussion)
+
+
+
 
 """ 
 
@@ -98,5 +108,31 @@ ANALYSE VAN DE BASELINE GEGEVEN DOOR DE TA'S:
         Indien er enkel wordt gekeken naar beslissingen met meer dan 10 votes per EEG is de accuraatheid nog beter
             Het zou dus mogelijk zijn dat waarnemingen met slechts enkele votes de accuraatheid (negatief) beinvloeden
         
+
+            
+Analyse huidige template:
+
+    Er zijn 6 doelen  / targets  meegegeven, dit zijn onder andere ook degene die in het artikel staan.
+    Seizure vote (SZ), LPD vote, GPD vote, LRDA vote, GRDA vote en dan nog eens other vote 
+    Ook zijn er 10 kanalen meegegeven, dit zijn de "virtuele plaatsen" waar de metingen normaal zouden geburen
+
+    Werking feature extractor:
+        .parquet file ingelezen met samplefrequentie van Fs = 200hz
+        Neemt een segment van 10s in het midden van de opname van 50 seconden
+        Berekent per kanaal enkele features:
+            Gemiddelde .mean, standaarddeviatie .std en piek-tot-piek amplitude .ptp
+        Berekent ook de energie van de verschillende banden (delta, theta, alpha, beta, zie eerste module van prof Blaschko) met PSD
+
+        Resultaat = feature vector van 10 kanalen en 7 features = 70 features per EEG segment
+
+    Werking build features:
+        Pakt rij per rij uit de ingegeven data
+        Zoekt juiste bestand in de train eegs op basis van id
+        Kijkt naar welk stukje er geanalyseerd wordt van 10 s (offset)
+        Roept dan extract_feaatures op op deze data en voegt alles toe aan een grote matrix
+
+    Werking allign_probabilities:
+        Zorgt ervoor dat er altijd 6 klassen zijn ookal worden er maar 5 ofzo gelezen in de data
+    
 
 """
