@@ -14,13 +14,14 @@ import pandas as pd
 from scipy.signal import welch
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, log_loss
-from sklearn.model_selection import GroupShuffleSplit
+from sklearn.model_selection import GroupKFold #Juist zoals de baseline K-fold gaan gebruiken
 
 TARGETS = ["seizure_vote", "lpd_vote", "gpd_vote", "lrda_vote", "grda_vote", "other_vote"]
 FS = 200
 # A small, interpretable subset of EEG electrodes (not the EKG channel).
 CHANNELS = ["Fp1", "F7", "T3", "T5", "O1", "Fp2", "F8", "T4", "T6", "O2"]
 BANDS = [(0.5, 4), (4, 8), (8, 13), (13, 30)]
+N_FOLDS = 5
 
 
 def extract_features(eeg_path, offset_seconds=0.0):
@@ -75,16 +76,44 @@ def align_probabilities(model, X, n_classes=6):
     return np.clip(p, 1e-8, None) / np.clip(p, 1e-8, None).sum(axis=1, keepdims=True)
 
 
+#KL divergentie functie toevoegen zoals in baseline, zo kan deze meerdere keren gebruikt worden voor de folds
+def kl_div(y_true, y_pred):
+    y_true = np.clip(y_true, 1e-12, 1.0)
+    return np.mean(np.sum(y_true * (np.log(y_true) - np.log(y_pred)), axis=1))
+
+
+#Cross-validation functie toevoegen, zie verslag voor uitleg, kan hergebruikt worden in main
+def patient_folds(full_train, n_folds=N_FOLDS):
+    """[STEP 0] Assign every patient in train.csv to one fold.
+
+    Computed on ALL patients (before any subsampling), so a patient always lands in the same fold,
+    whatever subset of EEGs a later step uses. GroupKFold is deterministic, so every run gives the same folds.
+    Returns a Series patient_id -> fold.
+    """
+    eegs = full_train.drop_duplicates(subset="eeg_id").reset_index(drop=True)
+    fold = np.full(len(eegs), -1)
+    for k, (_, val) in enumerate(GroupKFold(n_splits=n_folds).split(eegs, groups=eegs["patient_id"])):
+        fold[val] = k
+    return pd.Series(fold, index=eegs["patient_id"]).groupby(level=0).first()
+
+    #Patient land altijd in dezeflde fold, ook elke run geeft dezelfde folds wegens de bouw van de GroupKFold funcit
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data-dir", type=Path, default=Path("/kaggle/input/hms-harmful-brain-activity-classification"))
+    kaggle_paths = [Path("/kaggle/input/competitions/hms-harmful-brain-activity-classification"),   
+                    Path("/kaggle/input/hms-harmful-brain-activity-classification")]
+    parser.add_argument("--data-dir", type=Path,
+                        default=next((p for p in kaggle_paths if (p / "train.csv").exists()), kaggle_paths[0]))     #Aangezien soms de paden niet werken
     parser.add_argument("--max-train", type=int, default=2000, help="Limit examples for a quick classroom run; 0 uses all rows")
     parser.add_argument("--submission", action="store_true", help="Also predict the provided test EEGs")
-    args = parser.parse_args()
+    args, _ = parser.parse_known_args()
 
-    train = pd.read_csv(args.data_dir / "train.csv")
+    full_train = pd.read_csv(args.data_dir / "train.csv")
+    folds = patient_folds(full_train)  #Folds functie oproepen in main
+
+
     # Keep one annotated window per EEG for a fast, simple starting point.
-    train = train.drop_duplicates(subset="eeg_id").reset_index(drop=True)
+    train = full_train.drop_duplicates(subset="eeg_id").reset_index(drop=True)
     if args.max_train > 0 and len(train) > args.max_train:
         train = train.sample(n=args.max_train, random_state=42).reset_index(drop=True)
 
@@ -96,22 +125,41 @@ def main():
     print("Extracting training EEG features...")
     X = build_features(train, args.data_dir / "train_eegs", is_train=True)
 
-    # Split by patient, not EEG window, to prevent patient-level leakage.
-    splitter = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
-    idx_train, idx_val = next(splitter.split(X, hard_targets, groups=train["patient_id"]))
-
-    model = RandomForestClassifier(
-        n_estimators=150, min_samples_leaf=2, random_state=42, n_jobs=-1
-    )
-    model.fit(X[idx_train], hard_targets[idx_train])
-    val_prob = align_probabilities(model, X[idx_val])
-    val_pred = np.argmax(val_prob, axis=1)
-    print(f"Validation accuracy (consensus/majority class): {accuracy_score(hard_targets[idx_val], val_pred):.4f}")
-    print(f"Validation log loss (hard labels): {log_loss(hard_targets[idx_val], val_prob, labels=np.arange(6)):.4f}")
-    # Kaggle uses KL divergence between expert-vote distributions and predictions.
-    y_true = np.clip(soft_targets[idx_val], 1e-12, 1.0)
-    kl = np.mean(np.sum(y_true * (np.log(y_true) - np.log(val_prob)), axis=1))
-    print(f"Validation KL divergence (soft expert votes): {kl:.4f}")
+    # 5-fold cross-validation gegroepeerd per patient. Elke EEG exact 1x voorspeld door model dat patient nog niet heeft gezien
+    fold = train["patient_id"].map(folds).to_numpy()
+    oof = np.zeros_like(soft_targets)        # model predicties
+    oof_prior = np.zeros_like(soft_targets)  # referentie: gemiddelde verdeling van de stemmen van de train folds
+    rows = []
+    for k in range(N_FOLDS):
+        tr, va = fold != k, fold == k
+        model = RandomForestClassifier(
+            n_estimators=150, min_samples_leaf=2, random_state=42, n_jobs=-1
+        )
+        model.fit(X[tr], hard_targets[tr])
+        oof[va] = align_probabilities(model, X[va])
+        oof_prior[va] = soft_targets[tr].mean(axis=0)
+        rows.append({"fold": k, "n_val": int(va.sum()),
+                     "kl_prior": kl_div(soft_targets[va], oof_prior[va]),
+                     "kl_model": kl_div(soft_targets[va], oof[va]),
+                     "accuracy": accuracy_score(hard_targets[va], oof[va].argmax(axis=1))})
+        print(f"  fold {k}: n={rows[-1]['n_val']}, prior KL={rows[-1]['kl_prior']:.4f}, "
+              f"model KL={rows[-1]['kl_model']:.4f}")
+    per_fold = pd.DataFrame(rows)
+    
+    # van alles printen van alle folds
+    hi = votes.sum(axis=1) >= 10  # Net zoals template ook enkel rijen selecteren met meer dan 10 votes, aangezien er veel zijn met extreem weinig votes
+    kl_model, kl_prior = kl_div(soft_targets, oof), kl_div(soft_targets, oof_prior)
+    print(f"\nRows: {len(train)} from {train['patient_id'].nunique()} patients; "
+          f"{hi.sum()} rows with >= 10 votes")
+    print(f"Validation accuracy (consensus/majority class): {accuracy_score(hard_targets, oof.argmax(axis=1)):.4f}")
+    print(f"Validation log loss (hard labels): {log_loss(hard_targets, oof, labels=np.arange(6)):.4f}")
+    print(f"CV KL prior:  {kl_prior:.4f}")
+    print(f"CV KL model:  {kl_model:.4f}  (fold mean {per_fold.kl_model.mean():.4f} "
+          f"+- {per_fold.kl_model.std():.4f} sd)")
+    print(f"Gain vs prior: {1 - kl_model / kl_prior:.1%}")
+    print(f"CV KL on rows with >= 10 votes: prior {kl_div(soft_targets[hi], oof_prior[hi]):.4f}, "
+          f"model {kl_div(soft_targets[hi], oof[hi]):.4f}")
+    
 
     if args.submission:
         print("Refitting on all selected training recordings...")
@@ -128,3 +176,15 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+"""
+RESULTS FIRST RUN:
+    Rows: 2000 from 761 patients; 621 rows with >= 10 votes
+    Validation accuracy (consensus/majority class): 0.4920
+    Validation log loss (hard labels): 1.4159
+    CV KL prior:  1.2828
+    CV KL model:  1.1532  (fold mean 1.1541 +- 0.0631 sd)
+    Gain vs prior: 10.1%
+    CV KL on rows with >= 10 votes: prior 0.9149, model 0.8546
+"""
