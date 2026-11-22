@@ -20,6 +20,10 @@ from sklearn.metrics import accuracy_score, log_loss
 from sklearn.model_selection import GroupShuffleSplit
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import accuracy_score
+from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
+from sklearn.model_selection import GroupKFold
+from sklearn.preprocessing import StandardScaler
 
 TARGETS = ["seizure_vote", "lpd_vote", "gpd_vote", "lrda_vote", "grda_vote", "other_vote"]
 FS = 200
@@ -88,18 +92,32 @@ def to_probs(p):                    #zodat log() niet 0 kan zijn, niet nulle waa
     return p / p.sum(axis=1, keepdims=True)
 
 def main():
-    parser = argparse.ArgumentParser
-    parser.add_argument("--data-dir", type=Path, default=Path("/kaggle/input/hms-harmful-brain-activity-classification"))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data-dir", type=Path, default=Path("/kaggle/input/competitions/hms-harmful-brain-activity-classification"))
     parser.add_argument("--max-train", type=int, default=2000, help="Limit examples for a quick classroom run; 0 uses all rows")
+    parser.add_argument("--max-win", type=int, default=3, help="Max. gelabelde vensters (rijen) per EEG")   #Deze kunnen we dus ook aanpssen om meer EEG's per id te krijgen
     parser.add_argument("--submission", action="store_true", help="Also predict the provided test EEGs")
-    args, _ = parser.parse_known_args(["--max-train", "200"])   #Error in kaggle oplossen, dit zorgt er voor dat bepaalde speciale karakters genegeerd worden
+    args, _ = parser.parse_known_args(["--max-train", "2000", "--max-win", "3"])   #Error in kaggle oplossen, dit zorgt er voor dat bepaalde speciale karakters genegeerd worden
 
     train = pd.read_csv(args.data_dir / "train.csv")
+
+    """
     # Keep one annotated window per EEG for a fast, simple starting point.
     train = train.drop_duplicates(subset="eeg_id").reset_index(drop=True)
     if args.max_train > 0 and len(train) > args.max_train:
         train = train.sample(n=args.max_train, random_state=42).reset_index(drop=True)
+    """
 
+    #Meer EEG's gebruiken dan in template, willekeurig 2000 verschillende id's kiezen (random state 42 kiest wel telkens dezelfde)
+    #Wel meerdere metingen van eenzelfde eeg_id bijhouden
+    eeg_ids = train["eeg_id"].unique()
+    if args.max_train > 0 and len(eeg_ids) > args.max_train:
+        eeg_ids = np.random.RandomState(42).choice(eeg_ids, size=args.max_train, replace=False)
+    train = train[train["eeg_id"].isin(eeg_ids)]
+    train = train.sample(frac=1, random_state=42).groupby("eeg_id").head(args.max_win).reset_index(drop=True)  
+    print(f"{len(train)} rijen van {train['eeg_id'].nunique()} EEG's")
+ 
+    
     # Soft targets are the normalized expert votes; the simple RF fits hard labels.
     votes = train[TARGETS].to_numpy(dtype=float)
     soft_targets = votes / votes.sum(axis=1, keepdims=True)
@@ -175,7 +193,31 @@ Randomforest aanpassen, min_samples_leaf = 2
     Deze zal heel vaak 0 of 1 geven, grote fouten worden mega hard afgestraft door het Kl score ding.
     Eerst wordt er gewerkt met een hoger aantal, dit een beetje testen en bekijken welke beter is
 
-    RandomforestRegressor gebruiken met zelfde input, maar ander aantal leaves
+    RandomforestRegressor gebruiken met zelfde input, maar ander aantal voorbeelden per blad
         + de soft targets gebruiken ipv de hard targets
+
+
+De score met soft labels bedraagt slechts 1.0849
+
+max-train = 6000 en max-win = 3 met 5 leaves geeft: 
+    Prior KL: 1.3008
+    Validation accuracy: 0.4314
+    Validation KL divergence (soft expert votes): 1.1198
+    
+max-train = 2000 en max-win = 3 met 5 leaves geeft:
+    Prior KL: 1.3017
+    Validation accuracy: 0.4585
+    Validation KL divergence (soft expert votes): 1.1486  
+
+max-train = 6000 en max-win = 3 met 20 leaves geeft:
+    Prior KL: 1.3008
+    Validation accuracy: 0.4335
+    Validation KL divergence (soft expert votes): 1.1232
+
+max-train = 2000 en max-win = 3 met 20 leaves geeft:
+    Prior KL: 1.3017
+    Validation accuracy: 0.4508
+    Validation KL divergence (soft expert votes): 1.1588
+
 
 """
