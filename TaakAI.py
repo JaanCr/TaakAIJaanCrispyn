@@ -22,6 +22,8 @@ FS = 200
 # A small, interpretable subset of EEG electrodes (not the EKG channel).
 CHANNELS = ["Fp1", "F7", "T3", "T5", "O1", "Fp2", "F8", "T4", "T6", "O2"]
 BANDS = [(0.5, 4), (4, 8), (8, 13), (13, 30)]
+BIPOLAR = [("Fp1", "F7"), ("F7", "T3"), ("T3", "T5"), ("T5", "O1"),   # left lateral (LL)
+           ("Fp2", "F8"), ("F8", "T4"), ("T4", "T6"), ("T6", "O2")]   # right lateral (RL)
 N_FOLDS = 5
 
 
@@ -32,17 +34,18 @@ def extract_features(eeg_path, offset_seconds=0.0):
     concern its central 10 s. Test EEG files are exactly 50 s long.
     """
     frame = pd.read_parquet(eeg_path)
-    channels = [c for c in CHANNELS if c in frame.columns]
-    if not channels:
-        raise ValueError(f"No expected EEG channels in {eeg_path}")
+    channels = CHANNELS             # 10 kanalen gebruiken om de bipolaire paren op te stellen
+    missing = [c for c in channels if c not in frame.columns]
+    if missing:
+        raise ValueError(f"Missing EEG channels {missing} in {eeg_path}")
 
     start = int(round((float(offset_seconds) + 20.0) * FS))
     end = start + 10 * FS
     if end > len(frame):
         raise ValueError(f"EEG window outside file: {eeg_path}, offset={offset_seconds}")
-    segment = frame.iloc[start:end][channels].to_numpy(dtype=np.float64)
-
-    features = []
+    segment = frame.iloc[start:end][channels].to_numpy(dtype=np.float64, copy=True) # copy=True: origineel frame blijft ook bestaan
+    
+    # Zelfde opkuis van de elektrodes alsin de originele template
     for j in range(len(channels)):
         x = segment[:, j]
         if not np.isfinite(x).any():
@@ -50,7 +53,14 @@ def extract_features(eeg_path, offset_seconds=0.0):
         else:
             fill = np.nanmedian(x[np.isfinite(x)])
             x = np.where(np.isfinite(x), x, fill)
-        x = np.clip(x, -1000, 1000)
+        segment[:, j] = np.clip(x, -1000, 1000)
+
+    # Zelfde 7 features als eerder berekenen, nu per bipolair signaal ipv per elektrode
+    # Op deze manier invloed van de "montage" aanpassen, niet naar hoeveel we van de hersenen kijken
+    col = {c: j for j, c in enumerate(channels)}
+    features = []
+    for a, b in BIPOLAR:
+        x = segment[:, col[a]] - segment[:, col[b]]
         features.extend([np.mean(x), np.std(x), np.ptp(x)])
         frequencies, psd = welch(x, fs=FS, nperseg=min(512, len(x)))
         for low, high in BANDS:
@@ -279,4 +289,30 @@ On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 1.1061, >= 10 
 
 On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 1.1036, >= 10 votes model 0.8370
   model KL per fold: 1.1353, 1.0718, 1.1348, 1.1252, 1.0516
+
+
+
+################# Bipolaire kanalen gebruiken ###################
+Extracted 17089 recordings
+  fold 0: n=3418, prior KL=1.3098, model KL=1.0425
+  fold 1: n=3418, prior KL=1.2853, model KL=1.0101
+  fold 2: n=3418, prior KL=1.2746, model KL=1.0178
+  fold 3: n=3418, prior KL=1.3090, model KL=1.0162
+  fold 4: n=3417, prior KL=1.2951, model KL=0.9972
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.5296
+Validation log loss (hard labels): 1.2816
+CV KL prior:  1.2947
+CV KL model:  1.0167  (fold mean 1.0167 +- 0.0165 sd)
+Gain vs prior: 21.5%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.7547
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 1.0178, >= 10 votes model 0.7530
+  model KL per fold: 1.0198, 0.9795, 1.0983, 1.0137, 0.9817
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 1.0120, >= 10 votes model 0.7609
+  model KL per fold: 1.0217, 0.9881, 1.0451, 1.0089, 0.9969
+
+
 """
