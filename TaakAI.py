@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.signal import welch
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import accuracy_score, log_loss
 from sklearn.model_selection import GroupKFold #Juist zoals de baseline K-fold gaan gebruiken
 
@@ -69,10 +69,7 @@ def build_features(metadata, eeg_folder, is_train=True):
     return np.vstack(X)
 
 
-def align_probabilities(model, X, n_classes=6):
-    """Keep all six classes even when a small training subset omits one."""
-    p = np.zeros((len(X), n_classes), dtype=float)
-    p[:, model.classes_.astype(int)] = model.predict_proba(X)
+def to_probabilities(p):        #Vervangt align_proba, want regressor gebruikt 6 klassen, enkel ervoor zorgen dat een kans van 0 niet 0 is, maar heel klein
     return np.clip(p, 1e-8, None) / np.clip(p, 1e-8, None).sum(axis=1, keepdims=True)
 
 
@@ -117,7 +114,8 @@ def main():
     if args.max_train > 0 and len(train) > args.max_train:
         train = train.sample(n=args.max_train, random_state=42).reset_index(drop=True)
 
-    # Soft targets are the normalized expert votes; the simple RF fits hard labels.
+    # Soft targets are the normalized expert votes; RF gaat nu werken op de soft labels
+    # Harde labels enkel voor accuracy en log loss
     votes = train[TARGETS].to_numpy(dtype=float)
     soft_targets = votes / votes.sum(axis=1, keepdims=True)
     hard_targets = np.argmax(soft_targets, axis=1)
@@ -132,11 +130,12 @@ def main():
     rows = []
     for k in range(N_FOLDS):
         tr, va = fold != k, fold == k
-        model = RandomForestClassifier(
-            n_estimators=150, min_samples_leaf=2, random_state=42, n_jobs=-1
+        # RF regressor op de verdeling van de stemmen, "sqrt" is default van de classifier, al de rest ook default features ==> gaat enkel labels aanpassen
+        model = RandomForestRegressor(
+            n_estimators=150, min_samples_leaf=2, max_features="sqrt", random_state=42, n_jobs=-1
         )
-        model.fit(X[tr], hard_targets[tr])
-        oof[va] = align_probabilities(model, X[va])
+        model.fit(X[tr], soft_targets[tr])  
+        oof[va] = to_probabilities(model.predict(X[va])) 
         oof_prior[va] = soft_targets[tr].mean(axis=0)
         rows.append({"fold": k, "n_val": int(va.sum()),
                      "kl_prior": kl_div(soft_targets[va], oof_prior[va]),
@@ -163,11 +162,11 @@ def main():
 
     if args.submission:
         print("Refitting on all selected training recordings...")
-        model.fit(X, hard_targets)
+        model.fit(X, soft_targets)
         test = pd.read_csv(args.data_dir / "test.csv")
         print("Extracting test EEG features...")
         X_test = build_features(test, args.data_dir / "test_eegs", is_train=False)
-        pred = align_probabilities(model, X_test)
+        pred = to_probabilities(model, X_test)
         submission = pd.DataFrame(pred, columns=TARGETS)
         submission.insert(0, "eeg_id", test["eeg_id"].to_numpy())
         submission.to_csv("submission.csv", index=False)
@@ -179,12 +178,77 @@ if __name__ == "__main__":
 
 
 """
-RESULTS FIRST RUN:
-    Rows: 2000 from 761 patients; 621 rows with >= 10 votes
-    Validation accuracy (consensus/majority class): 0.4920
-    Validation log loss (hard labels): 1.4159
-    CV KL prior:  1.2828
-    CV KL model:  1.1532  (fold mean 1.1541 +- 0.0631 sd)
-    Gain vs prior: 10.1%
-    CV KL on rows with >= 10 votes: prior 0.9149, model 0.8546
+====================== BASIS TEMPLATE ===========================
+2000 recordings
+Validation accuracy (consensus/majority class): 0.4895
+Validation log loss (hard labels): 1.4694
+Validation KL divergence (soft expert votes): 1.1854
+
+
+5000 recordings
+Validation accuracy (consensus/majority class): 0.4607
+Validation log loss (hard labels): 1.4537
+Validation KL divergence (soft expert votes): 1.2031
+
+====================== RUN 1 MET CROSS VALIDATION ====================
+fold 0: n=384, prior KL=1.2726, model KL=1.1608
+  fold 1: n=407, prior KL=1.2491, model KL=1.1012
+  fold 2: n=389, prior KL=1.3396, model KL=1.2482
+  fold 3: n=411, prior KL=1.2982, model KL=1.1696
+  fold 4: n=409, prior KL=1.2566, model KL=1.0908
+
+Rows: 2000 from 761 patients; 621 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.4920
+Validation log loss (hard labels): 1.4159
+CV KL prior:  1.2828
+CV KL model:  1.1532  (fold mean 1.1541 +- 0.0631 sd)
+Gain vs prior: 10.1%
+CV KL on rows with >= 10 votes: prior 0.9149, model 0.8546
+
+====================== RUN 2 MET CROSS VALIDATION ====================
+fold 0: n=1019, prior KL=1.2839, model KL=1.1950
+  fold 1: n=1012, prior KL=1.2490, model KL=1.1232
+  fold 2: n=976, prior KL=1.2781, model KL=1.1837
+  fold 3: n=994, prior KL=1.2923, model KL=1.1581
+  fold 4: n=999, prior KL=1.2651, model KL=1.0637
+
+Rows: 5000 from 1276 patients; 1617 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.4866
+Validation log loss (hard labels): 1.4183
+CV KL prior:  1.2736
+CV KL model:  1.1447  (fold mean 1.1447 +- 0.0531 sd)
+Gain vs prior: 10.1%
+CV KL on rows with >= 10 votes: prior 0.9099, model 0.8737
+
+! ! ! ! ! ! ! ! ! ! ! Volgende runs zullen ook cross validatie hebben ! ! ! ! ! ! ! ! ! ! 
+
+====================== RUN 1 MET RF REGRESSOR ======================
+fold 0: n=384, prior KL=1.2726, model KL=1.1573
+  fold 1: n=407, prior KL=1.2491, model KL=1.1053
+  fold 2: n=389, prior KL=1.3396, model KL=1.2267
+  fold 3: n=411, prior KL=1.2982, model KL=1.1434
+  fold 4: n=409, prior KL=1.2566, model KL=1.0713
+
+Rows: 2000 from 761 patients; 621 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.4900
+Validation log loss (hard labels): 1.4117
+CV KL prior:  1.2828
+CV KL model:  1.1398  (fold mean 1.1408 +- 0.0586 sd)
+Gain vs prior: 11.2%
+CV KL on rows with >= 10 votes: prior 0.9149, model 0.8315
+
+====================== RUN 2 MET RF REGRESSOR ======================
+ fold 0: n=1019, prior KL=1.2839, model KL=1.1604
+  fold 1: n=1012, prior KL=1.2490, model KL=1.0990
+  fold 2: n=976, prior KL=1.2781, model KL=1.1450
+  fold 3: n=994, prior KL=1.2923, model KL=1.1359
+  fold 4: n=999, prior KL=1.2651, model KL=1.0693
+
+Rows: 5000 from 1276 patients; 1617 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.4826
+Validation log loss (hard labels): 1.4007
+CV KL prior:  1.2736
+CV KL model:  1.1219  (fold mean 1.1219 +- 0.0371 sd)
+Gain vs prior: 11.9%
+CV KL on rows with >= 10 votes: prior 0.9099, model 0.8299
 """
