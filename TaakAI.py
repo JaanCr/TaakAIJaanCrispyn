@@ -15,6 +15,7 @@ from scipy.signal import welch
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import accuracy_score, log_loss
 from sklearn.model_selection import GroupKFold #Juist zoals de baseline K-fold gaan gebruiken
+from joblib import Parallel, delayed    # parallell reading zodat alle eeg's tesamen sneller gelezen kunnen worden
 
 TARGETS = ["seizure_vote", "lpd_vote", "gpd_vote", "lrda_vote", "grda_vote", "other_vote"]
 FS = 200
@@ -59,15 +60,14 @@ def extract_features(eeg_path, offset_seconds=0.0):
 
 
 def build_features(metadata, eeg_folder, is_train=True):
-    X = []
-    for i, row in enumerate(metadata.itertuples(index=False)):
-        eeg_path = eeg_folder / f"{row.eeg_id}.parquet"
-        offset = row.eeg_label_offset_seconds if is_train else 0.0
-        X.append(extract_features(eeg_path, offset))
-        if (i + 1) % 200 == 0:
-            print(f"  Extracted {i + 1}/{len(metadata)} recordings")
+    jobs = (delayed(extract_features)(eeg_folder / f"{row.eeg_id}.parquet",
+                                      row.eeg_label_offset_seconds if is_train else 0.0)
+            for row in metadata.itertuples(index=False))
+    X = Parallel(n_jobs=-1, batch_size=64, verbose=5)(jobs)
+    print(f"  Extracted {len(X)} recordings")
     return np.vstack(X)
 
+#Zelfde build_features, maar alle CPU cores gebruiken, verder 
 
 def to_probabilities(p):        #Vervangt align_proba, want regressor gebruikt 6 klassen, enkel ervoor zorgen dat een kans van 0 niet 0 is, maar heel klein
     return np.clip(p, 1e-8, None) / np.clip(p, 1e-8, None).sum(axis=1, keepdims=True)
@@ -81,12 +81,6 @@ def kl_div(y_true, y_pred):
 
 #Cross-validation functie toevoegen, zie verslag voor uitleg, kan hergebruikt worden in main
 def patient_folds(full_train, n_folds=N_FOLDS):
-    """[STEP 0] Assign every patient in train.csv to one fold.
-
-    Computed on ALL patients (before any subsampling), so a patient always lands in the same fold,
-    whatever subset of EEGs a later step uses. GroupKFold is deterministic, so every run gives the same folds.
-    Returns a Series patient_id -> fold.
-    """
     eegs = full_train.drop_duplicates(subset="eeg_id").reset_index(drop=True)
     fold = np.full(len(eegs), -1)
     for k, (_, val) in enumerate(GroupKFold(n_splits=n_folds).split(eegs, groups=eegs["patient_id"])):
@@ -101,7 +95,7 @@ def main():
                     Path("/kaggle/input/hms-harmful-brain-activity-classification")]
     parser.add_argument("--data-dir", type=Path,
                         default=next((p for p in kaggle_paths if (p / "train.csv").exists()), kaggle_paths[0]))     #Aangezien soms de paden niet werken
-    parser.add_argument("--max-train", type=int, default=2000, help="Limit examples for a quick classroom run; 0 uses all rows")
+    parser.add_argument("--max-train", type=int, default= 0, help="Limit examples for a quick classroom run; 0 uses all rows")  #Default = 0 zorgt voor alle data
     parser.add_argument("--submission", action="store_true", help="Also predict the provided test EEGs")
     args, _ = parser.parse_known_args()
 
@@ -158,7 +152,18 @@ def main():
     print(f"Gain vs prior: {1 - kl_model / kl_prior:.1%}")
     print(f"CV KL on rows with >= 10 votes: prior {kl_div(soft_targets[hi], oof_prior[hi]):.4f}, "
           f"model {kl_div(soft_targets[hi], oof[hi]):.4f}")
-    
+
+    #Sectie toevoegen om niet manueel elke keer 2000 of 5000 in te voeren, deze waarden komen overeen met eerdere tests
+    all_eegs = full_train.drop_duplicates(subset="eeg_id").reset_index(drop=True)
+    for n_ref in (2000, 5000):
+        if len(train) <= n_ref:
+            continue
+        ref = train["eeg_id"].isin(all_eegs.sample(n=n_ref, random_state=42)["eeg_id"]).to_numpy()
+        print(f"\nOn the {n_ref} EEGs of the --max-train {n_ref} run: prior {kl_div(soft_targets[ref], oof_prior[ref]):.4f}, "
+              f"model {kl_div(soft_targets[ref], oof[ref]):.4f}, "
+              f">= 10 votes model {kl_div(soft_targets[ref & hi], oof[ref & hi]):.4f}")
+        print("  model KL per fold: " + ", ".join(
+            f"{kl_div(soft_targets[ref & (fold == k)], oof[ref & (fold == k)]):.4f}" for k in range(N_FOLDS)))
 
     if args.submission:
         print("Refitting on all selected training recordings...")
@@ -251,4 +256,27 @@ CV KL prior:  1.2736
 CV KL model:  1.1219  (fold mean 1.1219 +- 0.0371 sd)
 Gain vs prior: 11.9%
 CV KL on rows with >= 10 votes: prior 0.9099, model 0.8299
+
+
+###################### MEER DATA BEKIJKEN ########################
+Extracted 17089 recordings
+  fold 0: n=3418, prior KL=1.3098, model KL=1.1492
+  fold 1: n=3418, prior KL=1.2853, model KL=1.0837
+  fold 2: n=3418, prior KL=1.2746, model KL=1.1074
+  fold 3: n=3418, prior KL=1.3090, model KL=1.1328
+  fold 4: n=3417, prior KL=1.2951, model KL=1.0588
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.4919
+Validation log loss (hard labels): 1.3779
+CV KL prior:  1.2947
+CV KL model:  1.1064  (fold mean 1.1064 +- 0.0364 sd)
+Gain vs prior: 14.5%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.8252
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 1.1061, >= 10 votes model 0.8360
+  model KL per fold: 1.1371, 1.0525, 1.1913, 1.1182, 1.0371
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 1.1036, >= 10 votes model 0.8370
+  model KL per fold: 1.1353, 1.0718, 1.1348, 1.1252, 1.0516
 """
