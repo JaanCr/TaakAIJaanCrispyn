@@ -20,10 +20,14 @@ from joblib import Parallel, delayed    # parallell reading zodat alle eeg's tes
 TARGETS = ["seizure_vote", "lpd_vote", "gpd_vote", "lrda_vote", "grda_vote", "other_vote"]
 FS = 200
 # A small, interpretable subset of EEG electrodes (not the EKG channel).
-CHANNELS = ["Fp1", "F7", "T3", "T5", "O1", "Fp2", "F8", "T4", "T6", "O2"]
-BANDS = [(0.5, 4), (4, 8), (8, 13), (13, 30)]
+CHANNELS = ["Fp1", "F7", "T3", "T5", "O1", "Fp2", "F8", "T4", "T6", "O2",
+            "F3", "C3", "P3", "F4", "C4", "P4"]  # andere elektroden toevoegen, deze gebruiken in de bipolaire analyse
+BANDS = [(0.5, 1), (1, 2), (2, 3), (3, 4),  # delta band opsplitsen
+         (4, 8), (8, 13), (13, 30)]
 BIPOLAR = [("Fp1", "F7"), ("F7", "T3"), ("T3", "T5"), ("T5", "O1"),   # left lateral (LL)
-           ("Fp2", "F8"), ("F8", "T4"), ("T4", "T6"), ("T6", "O2")]   # right lateral (RL)
+           ("Fp2", "F8"), ("F8", "T4"), ("T4", "T6"), ("T6", "O2"),   # right lateral (RL)
+           ("Fp1", "F3"), ("F3", "C3"), ("C3", "P3"), ("P3", "O1"),   # left parasagittal (LP)
+           ("Fp2", "F4"), ("F4", "C4"), ("C4", "P4"), ("P4", "O2")]   # right parasagittal (RP)
 N_FOLDS = 5
 
 
@@ -35,38 +39,54 @@ def extract_features(eeg_path, offset_seconds=0.0):
     """
     frame = pd.read_parquet(eeg_path)
     channels = CHANNELS             # 10 kanalen gebruiken om de bipolaire paren op te stellen
-    missing = [c for c in channels if c not in frame.columns]
-    if missing:
-        raise ValueError(f"Missing EEG channels {missing} in {eeg_path}")
+    for c in channels:
+            if c not in frame.columns:
+                frame[c] = np.nan
 
     start = int(round((float(offset_seconds) + 20.0) * FS))
     end = start + 10 * FS
-    if end > len(frame):
+
+    start_50, end_50 = start - 20 * FS, end + 20 * FS       #Ook de gehele 50 seconden toevoegen
+    if start_50 < 0 or end_50 > len(frame):
         raise ValueError(f"EEG window outside file: {eeg_path}, offset={offset_seconds}")
-    segment = frame.iloc[start:end][channels].to_numpy(dtype=np.float64, copy=True) # copy=True: origineel frame blijft ook bestaan
+
+    segment = frame.iloc[start:end][channels].to_numpy(dtype=np.float64, copy=True)
+    context = frame.iloc[start_50:end_50][channels].to_numpy(dtype=np.float64, copy=True)
     
-    # Zelfde opkuis van de elektrodes alsin de originele template
-    for j in range(len(channels)):
-        x = segment[:, j]
-        if not np.isfinite(x).any():
-            x = np.zeros_like(x)
-        else:
-            fill = np.nanmedian(x[np.isfinite(x)])
-            x = np.where(np.isfinite(x), x, fill)
-        segment[:, j] = np.clip(x, -1000, 1000)
+    # Zelfde opkuis van de elektrodes al sin de originele template
+    # Nu ook per 10 seconden en per 50 seconden windows, zo blijven de centrale features identiek
+    for window in (segment, context):
+        for j in range(len(channels)):
+            x = window[:, j]
+            if not np.isfinite(x).any():
+                x = np.zeros_like(x)
+            else:
+                fill = np.nanmedian(x[np.isfinite(x)])
+                x = np.where(np.isfinite(x), x, fill)
+            window[:, j] = np.clip(x, -1000, 1000)
 
     # Zelfde 7 features als eerder berekenen, nu per bipolair signaal ipv per elektrode
     # Op deze manier invloed van de "montage" aanpassen, niet naar hoeveel we van de hersenen kijken
     col = {c: j for j, c in enumerate(channels)}
     features = []
+    context_features = []
+
     for a, b in BIPOLAR:
         x = segment[:, col[a]] - segment[:, col[b]]
         features.extend([np.mean(x), np.std(x), np.ptp(x)])
-        frequencies, psd = welch(x, fs=FS, nperseg=min(512, len(x)))
+        frequencies, psd = welch(x, fs=FS, nperseg=min(800, len(x)))    #800 samples = 4 s segmenten -> 0.25 Hz Tussen frequency bins, want anders zou er maar 1 zitten in de eerste subband van delta
         for low, high in BANDS:
             mask = (frequencies >= low) & (frequencies < high)
             features.append(np.log1p(np.sum(psd[mask])))
-    return np.asarray(features, dtype=np.float32)
+
+        #Hetzelfde doen als bij de 10 seconden windows maar dan voor de 50 seconden windows 
+        x50 = context[:, col[a]] - context[:, col[b]]
+        frequencies, psd = welch(x50, fs=FS, nperseg=800)
+        for low, high in BANDS:
+            mask = (frequencies >= low) & (frequencies < high)
+            context_features.append(np.log1p(np.sum(psd[mask])))
+            
+    return np.asarray(features + context_features, dtype=np.float32) 
 
 
 def build_features(metadata, eeg_folder, is_train=True):
@@ -106,7 +126,7 @@ def main():
     parser.add_argument("--data-dir", type=Path,
                         default=next((p for p in kaggle_paths if (p / "train.csv").exists()), kaggle_paths[0]))     #Aangezien soms de paden niet werken
     parser.add_argument("--max-train", type=int, default= 0, help="Limit examples for a quick classroom run; 0 uses all rows")  #Default = 0 zorgt voor alle data
-    parser.add_argument("--submission", action="store_true", help="Also predict the provided test EEGs")
+    parser.add_argument("--submission", action="store_true", default=True, help="Also predict the provided test EEGs")
     args, _ = parser.parse_known_args()
 
     full_train = pd.read_csv(args.data_dir / "train.csv")
@@ -181,7 +201,7 @@ def main():
         test = pd.read_csv(args.data_dir / "test.csv")
         print("Extracting test EEG features...")
         X_test = build_features(test, args.data_dir / "test_eegs", is_train=False)
-        pred = to_probabilities(model, X_test)
+        pred = to_probabilities(model.predict(X_test))
         submission = pd.DataFrame(pred, columns=TARGETS)
         submission.insert(0, "eeg_id", test["eeg_id"].to_numpy())
         submission.to_csv("submission.csv", index=False)
@@ -315,4 +335,26 @@ On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 1.0120, >= 10 
   model KL per fold: 1.0217, 0.9881, 1.0451, 1.0089, 0.9969
 
 
+
+################### MEER BIPOLAIRE PAREN #####################"
+Extracted 17089 recordings
+  fold 0: n=3418, prior KL=1.3098, model KL=1.0471
+  fold 1: n=3418, prior KL=1.2853, model KL=0.9955
+  fold 2: n=3418, prior KL=1.2746, model KL=1.0037
+  fold 3: n=3418, prior KL=1.3090, model KL=1.0208
+  fold 4: n=3417, prior KL=1.2951, model KL=0.9894
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.5289
+Validation log loss (hard labels): 1.2765
+CV KL prior:  1.2947
+CV KL model:  1.0113  (fold mean 1.0113 +- 0.0232 sd)
+Gain vs prior: 21.9%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.7514
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 1.0114, >= 10 votes model 0.7522
+  model KL per fold: 1.0101, 0.9592, 1.0827, 1.0157, 0.9921
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 1.0064, >= 10 votes model 0.7600
+  model KL per fold: 1.0280, 0.9754, 1.0257, 1.0162, 0.9874  
 """
