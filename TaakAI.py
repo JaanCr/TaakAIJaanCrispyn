@@ -31,6 +31,7 @@ BIPOLAR = [("Fp1", "F7"), ("F7", "T3"), ("T3", "T5"), ("T5", "O1"),   # left lat
 N_FOLDS = 5
 
 
+
 def extract_features(eeg_path, offset_seconds=0.0):
     """Extract features from the central 10 s of a 50 s annotated segment.
 
@@ -85,7 +86,7 @@ def extract_features(eeg_path, offset_seconds=0.0):
         for low, high in BANDS:
             mask = (frequencies >= low) & (frequencies < high)
             context_features.append(np.log1p(np.sum(psd[mask])))
-            
+
     return np.asarray(features + context_features, dtype=np.float32) 
 
 
