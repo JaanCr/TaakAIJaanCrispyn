@@ -7,6 +7,7 @@ Requires: numpy, pandas, scipy, scikit-learn, pyarrow.
 This is a teaching baseline, not a competitive Kaggle solution.
 """
 import argparse
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +29,8 @@ BIPOLAR = [("Fp1", "F7"), ("F7", "T3"), ("T3", "T5"), ("T5", "O1"),   # left lat
            ("Fp2", "F8"), ("F8", "T4"), ("T4", "T6"), ("T6", "O2"),   # right lateral (RL)
            ("Fp1", "F3"), ("F3", "C3"), ("C3", "P3"), ("P3", "O1"),   # left parasagittal (LP)
            ("Fp2", "F4"), ("F4", "C4"), ("C4", "P4"), ("P4", "O2")]   # right parasagittal (RP)
+REGIONS = ["LL", "RL", "LP", "RP"]      #De 4 regios van de spectogrammen
+SPEC_BANDS = {"delta": (0.5, 4), "theta": (4, 8), "alpha": (8, 13), "beta": (13, 20)}
 N_FOLDS = 5
 
 
@@ -64,7 +67,7 @@ def extract_features(eeg_path, offset_seconds=0.0):
             else:
                 fill = np.nanmedian(x[np.isfinite(x)])
                 x = np.where(np.isfinite(x), x, fill)
-            window[:, j] = np.clip(x, -1000, 1000)
+            window[:, j] = x
 
     # Zelfde 7 features als eerder berekenen, nu per bipolair signaal ipv per elektrode
     # Op deze manier invloed van de "montage" aanpassen, niet naar hoeveel we van de hersenen kijken
@@ -89,6 +92,54 @@ def extract_features(eeg_path, offset_seconds=0.0):
 
     return np.asarray(features + context_features, dtype=np.float32) 
 
+
+
+# 88 features van de 10 min spectogrammen nemen, exact hetzelfde zoals in de baseline
+# Per regio (4 zones) en per band mean, std, min en max over de tijd
+# Log band power (64 features), relatieve band power (16 features) en assymetrie van de gemiddelde log power (8 features)
+def spectrogram_features(spec_path, offset_seconds=0.0, is_test=False):
+    # Sommige spectogram rijen zijn leeg (gebleken uit data anlyse)     
+    warnings.filterwarnings("ignore", message="Mean of empty slice", category=RuntimeWarning)
+    spec = pd.read_parquet(spec_path)
+    if is_test:
+        start = max(0, (len(spec) - 300) // 2)
+        spec = spec.iloc[start:start + 300]
+    else:
+        t = spec["time"].to_numpy()
+        spec = spec[(t >= offset_seconds) & (t < offset_seconds + 600)]
+    columns = [c for c in spec.columns if c != "time"]
+    values = spec[columns].to_numpy(dtype=np.float64)
+    freq = np.array([float(c.split("_")[1]) for c in columns])
+    region = np.array([c.split("_")[0] for c in columns])
+
+    feats = {}
+    total = {r: 0.0 for r in REGIONS}
+    band_power = {}
+    for r in REGIONS:
+        for b, (lo, hi) in SPEC_BANDS.items():
+            idx = (region == r) & (freq >= lo) & (freq < hi)
+            p = np.nanmean(values[:, idx], axis=1) if len(values) else np.zeros(1)  
+            lp = np.log1p(np.nan_to_num(p, nan=0.0).clip(min=0))
+            feats[f"{r}_{b}_mean"], feats[f"{r}_{b}_std"] = lp.mean(), lp.std()
+            feats[f"{r}_{b}_min"], feats[f"{r}_{b}_max"] = lp.min(), lp.max()
+            band_power[(r, b)] = np.nanmean(p) if np.isfinite(p).any() else 0.0
+            total[r] += band_power[(r, b)]
+    for (r, b), v in band_power.items():
+        feats[f"{r}_{b}_rel"] = v / (total[r] + 1e-6)
+    for b in SPEC_BANDS:
+        feats[f"asym_lat_{b}"] = feats[f"LL_{b}_mean"] - feats[f"RL_{b}_mean"]
+        feats[f"asym_par_{b}"] = feats[f"LP_{b}_mean"] - feats[f"RP_{b}_mean"]
+    return np.nan_to_num(np.asarray(list(feats.values()), dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def build_spectrogram_features(metadata, spec_folder, is_train=True):
+    # Spectogram features van elke rij, parallell lezen zoals andere functie van de features
+    jobs = (delayed(spectrogram_features)(spec_folder / f"{row.spectrogram_id}.parquet",
+                                          row.spectrogram_label_offset_seconds if is_train else 0.0, not is_train)
+            for row in metadata.itertuples(index=False))
+    S = Parallel(n_jobs=-1, batch_size=64, verbose=5)(jobs)
+    print(f"  Extracted {len(S)} spectrograms")
+    return np.vstack(S)
 
 def build_features(metadata, eeg_folder, is_train=True):
     jobs = (delayed(extract_features)(eeg_folder / f"{row.eeg_id}.parquet",
@@ -147,6 +198,9 @@ def main():
 
     print("Extracting training EEG features...")
     X = build_features(train, args.data_dir / "train_eegs", is_train=True)
+    print("Extracting training spectrogram features...") 
+    X = np.hstack([X, build_spectrogram_features(train, args.data_dir / "train_spectrograms", is_train=True)])
+    print(f"Feature matrix: {X.shape}")
 
     # 5-fold cross-validation gegroepeerd per patient. Elke EEG exact 1x voorspeld door model dat patient nog niet heeft gezien
     fold = train["patient_id"].map(folds).to_numpy()
@@ -202,6 +256,8 @@ def main():
         test = pd.read_csv(args.data_dir / "test.csv")
         print("Extracting test EEG features...")
         X_test = build_features(test, args.data_dir / "test_eegs", is_train=False)
+        X_test = np.hstack([X_test, build_spectrogram_features(
+            test, args.data_dir / "test_spectrograms", is_train=False)])
         pred = to_probabilities(model.predict(X_test))
         submission = pd.DataFrame(pred, columns=TARGETS)
         submission.insert(0, "eeg_id", test["eeg_id"].to_numpy())
@@ -358,4 +414,97 @@ On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 1.0114, >= 10 
 
 On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 1.0064, >= 10 votes model 0.7600
   model KL per fold: 1.0280, 0.9754, 1.0257, 1.0162, 0.9874  
+
+################### Fijnere delta banden ######################
+Extracted 17089 recordings
+  fold 0: n=3418, prior KL=1.3098, model KL=1.0015
+  fold 1: n=3418, prior KL=1.2853, model KL=0.9558
+  fold 2: n=3418, prior KL=1.2746, model KL=0.9547
+  fold 3: n=3418, prior KL=1.3090, model KL=0.9711
+  fold 4: n=3417, prior KL=1.2951, model KL=0.9597
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.5494
+Validation log loss (hard labels): 1.2291
+CV KL prior:  1.2947
+CV KL model:  0.9686  (fold mean 0.9686 +- 0.0195 sd)
+Gain vs prior: 25.2%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.7105
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.9711, >= 10 votes model 0.7144
+  model KL per fold: 0.9748, 0.9174, 1.0369, 0.9722, 0.9572
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.9630, >= 10 votes model 0.7155
+  model KL per fold: 0.9772, 0.9293, 0.9816, 0.9707, 0.9569
+
+################### 50 seconden windows mee in rekening brengen #######################
+Extracted 17089 recordings
+  fold 0: n=3418, prior KL=1.3098, model KL=0.9911
+  fold 1: n=3418, prior KL=1.2853, model KL=0.9406
+  fold 2: n=3418, prior KL=1.2746, model KL=0.9349
+  fold 3: n=3418, prior KL=1.3090, model KL=0.9642
+  fold 4: n=3417, prior KL=1.2951, model KL=0.9460
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.5543
+Validation log loss (hard labels): 1.2156
+CV KL prior:  1.2947
+CV KL model:  0.9554  (fold mean 0.9554 +- 0.0228 sd)
+Gain vs prior: 26.2%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.7002
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.9598, >= 10 votes model 0.6969
+  model KL per fold: 0.9563, 0.9027, 1.0226, 0.9613, 0.9588
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.9514, >= 10 votes model 0.7066
+  model KL per fold: 0.9709, 0.9157, 0.9588, 0.9645, 0.9472
+
+
+#################### GEENN CLIPPING MEER #######################
+ Extracted 17089 recordings
+  fold 0: n=3418, prior KL=1.3098, model KL=0.9889
+  fold 1: n=3418, prior KL=1.2853, model KL=0.9470
+  fold 2: n=3418, prior KL=1.2746, model KL=0.9318
+  fold 3: n=3418, prior KL=1.3090, model KL=0.9539
+  fold 4: n=3417, prior KL=1.2951, model KL=0.9437
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.5545
+Validation log loss (hard labels): 1.2139
+CV KL prior:  1.2947
+CV KL model:  0.9531  (fold mean 0.9531 +- 0.0216 sd)
+Gain vs prior: 26.4%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.7044
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.9549, >= 10 votes model 0.6947
+  model KL per fold: 0.9622, 0.9061, 1.0216, 0.9422, 0.9458
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.9471, >= 10 votes model 0.7074
+  model KL per fold: 0.9716, 0.9172, 0.9588, 0.9486, 0.9396
+Refitting on all selected training recordings...
+
+
+
+############### MET SPECTOGRAM FEATURES #####################
+Extracted 17089 spectrograms
+Feature matrix: (17089, 360)
+  fold 0: n=3418, prior KL=1.3098, model KL=0.9542
+  fold 1: n=3418, prior KL=1.2853, model KL=0.9207
+  fold 2: n=3418, prior KL=1.2746, model KL=0.8957
+  fold 3: n=3418, prior KL=1.3090, model KL=0.9251
+  fold 4: n=3417, prior KL=1.2951, model KL=0.9304
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.5680
+Validation log loss (hard labels): 1.1840
+CV KL prior:  1.2947
+CV KL model:  0.9252  (fold mean 0.9252 +- 0.0210 sd)
+Gain vs prior: 28.5%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.6757
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.9257, >= 10 votes model 0.6643
+  model KL per fold: 0.9258, 0.8924, 0.9733, 0.9131, 0.9262
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.9227, >= 10 votes model 0.6804
+  model KL per fold: 0.9378, 0.9009, 0.9217, 0.9244, 0.9288
 """
