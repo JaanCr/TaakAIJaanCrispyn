@@ -162,12 +162,20 @@ def build_features(metadata, eeg_folder, is_train=True):
     return np.vstack(X)
 
 #HGB met baseline instellingen gefit op zachte labels
-def fit_model(X, Y):
+def fit_model(X, Y, row_weight=None):
     model = HistGradientBoostingClassifier(learning_rate=0.05, max_iter=300, max_leaf_nodes=31,
                                            l2_regularization=1.0, random_state=42)
     Xe, ye, we = expand(X, Y)
+
+    # 1 gewicht per trainingsrij. ELke kopie van een rij wordt proportioneel tov aantal stemmen voor die bepaalde klasse
+    if row_weight is not None:  # [STEP 6] same repeat-and-drop as in expand(), applied to the row weights
+        we = we * np.repeat(row_weight, Y.shape[1])[Y.reshape(-1) > 0]
     return model.fit(Xe, ye, sample_weight=we)
 
+
+# Trainingsgewicht per rij = aantal votes / gemiddeld aantal votes
+def vote_weights(n_votes):
+    return n_votes / n_votes.mean()
 
 #Zelfde zoals in baseline, kansen van de klasse in de volgore van de targets
 def predict_model(model, X):
@@ -221,6 +229,7 @@ def main():
     votes = train[TARGETS].to_numpy(dtype=float)
     soft_targets = votes / votes.sum(axis=1, keepdims=True)
     hard_targets = np.argmax(soft_targets, axis=1)
+    n_votes = votes.sum(axis=1)     #Aantal expert votes per rij
 
     print("Extracting training EEG features...")
     X = build_features(train, args.data_dir / "train_eegs", is_train=True)
@@ -236,7 +245,7 @@ def main():
     for k in range(N_FOLDS):
         tr, va = fold != k, fold == k
         # HGB op de zachte labels, is RF-regressor in het andere model
-        model = fit_model(X[tr], soft_targets[tr])
+        model = fit_model(X[tr], soft_targets[tr], vote_weights(n_votes[tr]))
         oof[va] = predict_model(model, X[va])
         oof_prior[va] = soft_targets[tr].mean(axis=0)
         rows.append({"fold": k, "n_val": int(va.sum()),
@@ -275,7 +284,7 @@ def main():
 
     if args.submission:
         print("Refitting on all selected training recordings...")
-        model = fit_model(X, soft_targets)  
+        model = fit_model(X, soft_targets, vote_weights(n_votes))
         test = pd.read_csv(args.data_dir / "test.csv")
         print("Extracting test EEG features...")
         X_test = build_features(test, args.data_dir / "test_eegs", is_train=False)
