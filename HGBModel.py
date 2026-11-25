@@ -173,6 +173,34 @@ def fit_model(X, Y, row_weight=None):
     return model.fit(Xe, ye, sample_weight=we)
 
 
+# Aantal stemmen van het window / aantal windows gebruikt voor specifieke EEG. En dan gescaleerd zodat gewichten optellen tot aantal EEG's
+def window_weights(n_votes, n_windows, n_eegs):
+    w = n_votes / n_windows
+    return w * (n_eegs / w.sum())
+
+
+# Gelabelde windows gebruiken voor training, per EEG: volgende window start altijd min_spacing verder dan eerder window
+# Maximaal max_win, indien dit 1 is zitten we bij vorige versie van de code
+def select_windows(full_train, first_rows, max_win, min_spacing):
+    rows = full_train[full_train["eeg_id"].isin(first_rows["eeg_id"])]
+    rows = rows.sort_values(["eeg_id", "eeg_label_offset_seconds"], kind="mergesort") 
+    first_index = set(first_rows["row_index"])
+    keep, n_windows = [], {}
+    for eeg_id, g in rows.groupby("eeg_id", sort=False):
+        chosen, last = 0, None
+        for idx, off in zip(g.index, g["eeg_label_offset_seconds"]):
+            if chosen == max_win:
+                break
+            if last is None or off - last >= min_spacing:
+                if last is None:
+                    assert idx in first_index, "the first chosen window must be the evaluation row"
+                else:
+                    keep.append(idx)
+                chosen, last = chosen + 1, off
+        n_windows[eeg_id] = chosen
+    return full_train.loc[keep].reset_index(drop=True), pd.Series(n_windows)
+
+
 # Trainingsgewicht per rij = aantal votes / gemiddeld aantal votes
 def vote_weights(n_votes):
     return n_votes / n_votes.mean()
@@ -212,6 +240,8 @@ def main():
     parser.add_argument("--data-dir", type=Path,
                         default=next((p for p in kaggle_paths if (p / "train.csv").exists()), kaggle_paths[0]))     #Aangezien soms de paden niet werken
     parser.add_argument("--max-train", type=int, default= 0, help="Limit examples for a quick classroom run; 0 uses all rows")  #Default = 0 zorgt voor alle data
+    parser.add_argument("--max-win", type=int, default=5, help="Labelled windows per EEG used for training")
+    parser.add_argument("--min-spacing", type=float, default=10.0, help="Minimum seconds between chosen windows")   #hier 10 seconden instellen als minimum tijd tussen 2 windows van dezelfde EEG
     parser.add_argument("--submission", action="store_true", default=True, help="Also predict the provided test EEGs")
     args, _ = parser.parse_known_args()
 
@@ -220,7 +250,8 @@ def main():
 
 
     # Keep one annotated window per EEG for a fast, simple starting point.
-    train = full_train.drop_duplicates(subset="eeg_id").reset_index(drop=True)
+    train = full_train.drop_duplicates(subset="eeg_id").reset_index(drop=False)
+    train = train.rename(columns={"index": "row_index"}) 
     if args.max_train > 0 and len(train) > args.max_train:
         train = train.sample(n=args.max_train, random_state=42).reset_index(drop=True)
 
@@ -237,23 +268,45 @@ def main():
     X = np.hstack([X, build_spectrogram_features(train, args.data_dir / "train_spectrograms", is_train=True)])
     print(f"Feature matrix: {X.shape}")
 
+    # Extra gelabelde windows, ENKEL VOOR TRAINING want evaluatie gebeurt op eerste window
+    extra, n_windows = select_windows(full_train, train, args.max_win, args.min_spacing)
+    print(f"Training windows: {len(train)} first + {len(extra)} extra (max {args.max_win} per EEG, "
+          f">= {args.min_spacing:g} s apart)")
+    if len(extra):
+        X_extra = np.hstack([build_features(extra, args.data_dir / "train_eegs", is_train=True),
+                             build_spectrogram_features(extra, args.data_dir / "train_spectrograms", is_train=True)])
+    else:
+        X_extra = np.zeros((0, X.shape[1]), dtype=X.dtype)
+    votes_extra = extra[TARGETS].to_numpy(dtype=float).reshape(-1, len(TARGETS))
+    # All training rows: first windows first (same order as before), then the extra windows.
+    X_all = np.vstack([X, X_extra])
+    Y_all = np.vstack([soft_targets, votes_extra / votes_extra.sum(axis=1, keepdims=True)])
+    n_votes_all = np.concatenate([n_votes, votes_extra.sum(axis=1)])
+    n_win_all = np.concatenate([train["eeg_id"].map(n_windows), extra["eeg_id"].map(n_windows)]).astype(float)
+    is_first = np.arange(len(X_all)) < len(X)
+
     # 5-fold cross-validation gegroepeerd per patient. Elke EEG exact 1x voorspeld door model dat patient nog niet heeft gezien
     fold = train["patient_id"].map(folds).to_numpy()
+    fold_all = np.concatenate([fold, extra["patient_id"].map(folds).to_numpy()])
     oof = np.zeros_like(soft_targets)        # model predicties
     oof_prior = np.zeros_like(soft_targets)  # referentie: gemiddelde verdeling van de stemmen van de train folds
     rows = []
+    hi = votes.sum(axis=1) >= 10        # Voor rijen met minstens 10 votes
     for k in range(N_FOLDS):
         tr, va = fold != k, fold == k
         # HGB op de zachte labels, is RF-regressor in het andere model
-        model = fit_model(X[tr], soft_targets[tr], vote_weights(n_votes[tr]))
+        t_all = fold_all != k
+        wt = window_weights(n_votes_all[t_all], n_win_all[t_all], (t_all & is_first).sum())
+        model = fit_model(X_all[t_all], Y_all[t_all], wt)
         oof[va] = predict_model(model, X[va])
         oof_prior[va] = soft_targets[tr].mean(axis=0)
         rows.append({"fold": k, "n_val": int(va.sum()),
                      "kl_prior": kl_div(soft_targets[va], oof_prior[va]),
                      "kl_model": kl_div(soft_targets[va], oof[va]),
-                     "accuracy": accuracy_score(hard_targets[va], oof[va].argmax(axis=1))})
+                     "accuracy": accuracy_score(hard_targets[va], oof[va].argmax(axis=1)),
+                     "kl_model_hi": kl_div(soft_targets[va & hi], oof[va & hi])})
         print(f"  fold {k}: n={rows[-1]['n_val']}, prior KL={rows[-1]['kl_prior']:.4f}, "
-              f"model KL={rows[-1]['kl_model']:.4f}")
+              f"model KL={rows[-1]['kl_model']:.4f}, model KL >= 10 votes={rows[-1]['kl_model_hi']:.4f}")
     per_fold = pd.DataFrame(rows)
     
     # van alles printen van alle folds
@@ -284,7 +337,7 @@ def main():
 
     if args.submission:
         print("Refitting on all selected training recordings...")
-        model = fit_model(X, soft_targets, vote_weights(n_votes))
+        model = fit_model(X_all, Y_all, window_weights(n_votes_all, n_win_all, len(X)))
         test = pd.read_csv(args.data_dir / "test.csv")
         print("Extracting test EEG features...")
         X_test = build_features(test, args.data_dir / "test_eegs", is_train=False)
