@@ -1,0 +1,292 @@
+"""HMS EEG classification: simple scikit-learn teaching baseline.
+
+Run in a Kaggle notebook with the HMS competition dataset attached, or locally:
+    python hms_sklearn_starter.py --data-dir /path/to/hms-harmful-brain-activity-classification
+
+Requires: numpy, pandas, scipy, scikit-learn, pyarrow.
+This is a teaching baseline, not a competitive Kaggle solution.
+"""
+import argparse
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy.signal import welch
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.metrics import accuracy_score, log_loss
+from sklearn.model_selection import GroupKFold #Juist zoals de baseline K-fold gaan gebruiken
+from joblib import Parallel, delayed    # parallell reading zodat alle eeg's tesamen sneller gelezen kunnen worden
+
+TARGETS = ["seizure_vote", "lpd_vote", "gpd_vote", "lrda_vote", "grda_vote", "other_vote"]
+FS = 200
+# A small, interpretable subset of EEG electrodes (not the EKG channel).
+CHANNELS = ["Fp1", "F7", "T3", "T5", "O1", "Fp2", "F8", "T4", "T6", "O2",
+            "F3", "C3", "P3", "F4", "C4", "P4"]  # andere elektroden toevoegen, deze gebruiken in de bipolaire analyse
+BANDS = [(0.5, 1), (1, 2), (2, 3), (3, 4),  # delta band opsplitsen
+         (4, 8), (8, 13), (13, 30)]
+BIPOLAR = [("Fp1", "F7"), ("F7", "T3"), ("T3", "T5"), ("T5", "O1"),   # left lateral (LL)
+           ("Fp2", "F8"), ("F8", "T4"), ("T4", "T6"), ("T6", "O2"),   # right lateral (RL)
+           ("Fp1", "F3"), ("F3", "C3"), ("C3", "P3"), ("P3", "O1"),   # left parasagittal (LP)
+           ("Fp2", "F4"), ("F4", "C4"), ("C4", "P4"), ("P4", "O2")]   # right parasagittal (RP)
+REGIONS = ["LL", "RL", "LP", "RP"]      #De 4 regios van de spectogrammen
+SPEC_BANDS = {"delta": (0.5, 4), "theta": (4, 8), "alpha": (8, 13), "beta": (13, 20)}
+N_FOLDS = 5
+
+
+
+def extract_features(eeg_path, offset_seconds=0.0):
+    """Extract features from the central 10 s of a 50 s annotated segment.
+
+    train.csv offsets refer to the START of each 50 s segment; the labels
+    concern its central 10 s. Test EEG files are exactly 50 s long.
+    """
+    frame = pd.read_parquet(eeg_path)
+    channels = CHANNELS             # 10 kanalen gebruiken om de bipolaire paren op te stellen
+    for c in channels:
+            if c not in frame.columns:
+                frame[c] = np.nan
+
+    start = int(round((float(offset_seconds) + 20.0) * FS))
+    end = start + 10 * FS
+
+    start_50, end_50 = start - 20 * FS, end + 20 * FS       #Ook de gehele 50 seconden toevoegen
+    if start_50 < 0 or end_50 > len(frame):
+        raise ValueError(f"EEG window outside file: {eeg_path}, offset={offset_seconds}")
+
+    segment = frame.iloc[start:end][channels].to_numpy(dtype=np.float64, copy=True)
+    context = frame.iloc[start_50:end_50][channels].to_numpy(dtype=np.float64, copy=True)
+    
+    # Zelfde opkuis van de elektrodes al sin de originele template
+    # Nu ook per 10 seconden en per 50 seconden windows, zo blijven de centrale features identiek
+    for window in (segment, context):
+        for j in range(len(channels)):
+            x = window[:, j]
+            if not np.isfinite(x).any():
+                x = np.zeros_like(x)
+            else:
+                fill = np.nanmedian(x[np.isfinite(x)])
+                x = np.where(np.isfinite(x), x, fill)
+            window[:, j] = x
+
+    # Zelfde 7 features als eerder berekenen, nu per bipolair signaal ipv per elektrode
+    # Op deze manier invloed van de "montage" aanpassen, niet naar hoeveel we van de hersenen kijken
+    col = {c: j for j, c in enumerate(channels)}
+    features = []
+    context_features = []
+
+    for a, b in BIPOLAR:
+        x = segment[:, col[a]] - segment[:, col[b]]
+        features.extend([np.mean(x), np.std(x), np.ptp(x)])
+        frequencies, psd = welch(x, fs=FS, nperseg=min(800, len(x)))    #800 samples = 4 s segmenten -> 0.25 Hz Tussen frequency bins, want anders zou er maar 1 zitten in de eerste subband van delta
+        for low, high in BANDS:
+            mask = (frequencies >= low) & (frequencies < high)
+            features.append(np.log1p(np.sum(psd[mask])))
+
+        #Hetzelfde doen als bij de 10 seconden windows maar dan voor de 50 seconden windows 
+        x50 = context[:, col[a]] - context[:, col[b]]
+        frequencies, psd = welch(x50, fs=FS, nperseg=800)
+        for low, high in BANDS:
+            mask = (frequencies >= low) & (frequencies < high)
+            context_features.append(np.log1p(np.sum(psd[mask])))
+
+    return np.asarray(features + context_features, dtype=np.float32) 
+
+
+
+# 88 features van de 10 min spectogrammen nemen, exact hetzelfde zoals in de baseline
+# Per regio (4 zones) en per band mean, std, min en max over de tijd
+# Log band power (64 features), relatieve band power (16 features) en assymetrie van de gemiddelde log power (8 features)
+def spectrogram_features(spec_path, offset_seconds=0.0, is_test=False):
+    # Sommige spectogram rijen zijn leeg (gebleken uit data anlyse)     
+    warnings.filterwarnings("ignore", message="Mean of empty slice", category=RuntimeWarning)
+    spec = pd.read_parquet(spec_path)
+    if is_test:
+        start = max(0, (len(spec) - 300) // 2)
+        spec = spec.iloc[start:start + 300]
+    else:
+        t = spec["time"].to_numpy()
+        spec = spec[(t >= offset_seconds) & (t < offset_seconds + 600)]
+    columns = [c for c in spec.columns if c != "time"]
+    values = spec[columns].to_numpy(dtype=np.float64)
+    freq = np.array([float(c.split("_")[1]) for c in columns])
+    region = np.array([c.split("_")[0] for c in columns])
+
+    feats = {}
+    total = {r: 0.0 for r in REGIONS}
+    band_power = {}
+    for r in REGIONS:
+        for b, (lo, hi) in SPEC_BANDS.items():
+            idx = (region == r) & (freq >= lo) & (freq < hi)
+            p = np.nanmean(values[:, idx], axis=1) if len(values) else np.zeros(1)  
+            lp = np.log1p(np.nan_to_num(p, nan=0.0).clip(min=0))
+            feats[f"{r}_{b}_mean"], feats[f"{r}_{b}_std"] = lp.mean(), lp.std()
+            feats[f"{r}_{b}_min"], feats[f"{r}_{b}_max"] = lp.min(), lp.max()
+            band_power[(r, b)] = np.nanmean(p) if np.isfinite(p).any() else 0.0
+            total[r] += band_power[(r, b)]
+    for (r, b), v in band_power.items():
+        feats[f"{r}_{b}_rel"] = v / (total[r] + 1e-6)
+    for b in SPEC_BANDS:
+        feats[f"asym_lat_{b}"] = feats[f"LL_{b}_mean"] - feats[f"RL_{b}_mean"]
+        feats[f"asym_par_{b}"] = feats[f"LP_{b}_mean"] - feats[f"RP_{b}_mean"]
+    return np.nan_to_num(np.asarray(list(feats.values()), dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def build_spectrogram_features(metadata, spec_folder, is_train=True):
+    # Spectogram features van elke rij, parallell lezen zoals andere functie van de features
+    jobs = (delayed(spectrogram_features)(spec_folder / f"{row.spectrogram_id}.parquet",
+                                          row.spectrogram_label_offset_seconds if is_train else 0.0, not is_train)
+            for row in metadata.itertuples(index=False))
+    S = Parallel(n_jobs=-1, batch_size=64, verbose=5)(jobs)
+    print(f"  Extracted {len(S)} spectrograms")
+    return np.vstack(S)
+
+
+#Soft labels voor een classifier, methode van in de baseline
+    #Elke sample is 1x per klasse herhaald, die klasse als label meegeven en klasse stemverdeling als gewicht
+    #Indien gewicht = 0 wordt deze gedropped, gewicht minimaliseren komt overeen met KL minimaliseren
+def expand(X, Y):
+    n, k = Y.shape
+    Xr = np.repeat(X, k, axis=0)
+    yr = np.tile(np.arange(k), n)
+    wr = Y.reshape(-1)
+    keep = wr > 0
+    return Xr[keep], yr[keep], wr[keep]
+
+def build_features(metadata, eeg_folder, is_train=True):
+    jobs = (delayed(extract_features)(eeg_folder / f"{row.eeg_id}.parquet",
+                                      row.eeg_label_offset_seconds if is_train else 0.0)
+            for row in metadata.itertuples(index=False))
+    X = Parallel(n_jobs=-1, batch_size=64, verbose=5)(jobs)
+    print(f"  Extracted {len(X)} recordings")
+    return np.vstack(X)
+
+#HGB met baseline instellingen gefit op zachte labels
+def fit_model(X, Y):
+    model = HistGradientBoostingClassifier(learning_rate=0.05, max_iter=300, max_leaf_nodes=31,
+                                           l2_regularization=1.0, random_state=42)
+    Xe, ye, we = expand(X, Y)
+    return model.fit(Xe, ye, sample_weight=we)
+
+
+#Zelfde zoals in baseline, kansen van de klasse in de volgore van de targets
+def predict_model(model, X):
+    p = np.zeros((len(X), len(TARGETS)))
+    p[:, model.classes_.astype(int)] = model.predict_proba(X)
+    return to_probabilities(p)
+
+#Zelfde build_features, maar alle CPU cores gebruiken, verder 
+
+def to_probabilities(p):        #Vervangt align_proba, want regressor gebruikt 6 klassen, enkel ervoor zorgen dat een kans van 0 niet 0 is, maar heel klein
+    return np.clip(p, 1e-8, None) / np.clip(p, 1e-8, None).sum(axis=1, keepdims=True)
+
+
+#KL divergentie functie toevoegen zoals in baseline, zo kan deze meerdere keren gebruikt worden voor de folds
+def kl_div(y_true, y_pred):
+    y_true = np.clip(y_true, 1e-12, 1.0)
+    return np.mean(np.sum(y_true * (np.log(y_true) - np.log(y_pred)), axis=1))
+
+
+#Cross-validation functie toevoegen, zie verslag voor uitleg, kan hergebruikt worden in main
+def patient_folds(full_train, n_folds=N_FOLDS):
+    eegs = full_train.drop_duplicates(subset="eeg_id").reset_index(drop=True)
+    fold = np.full(len(eegs), -1)
+    for k, (_, val) in enumerate(GroupKFold(n_splits=n_folds).split(eegs, groups=eegs["patient_id"])):
+        fold[val] = k
+    return pd.Series(fold, index=eegs["patient_id"]).groupby(level=0).first()
+
+    #Patient land altijd in dezeflde fold, ook elke run geeft dezelfde folds wegens de bouw van de GroupKFold funcit
+
+def main():
+    parser = argparse.ArgumentParser()
+    kaggle_paths = [Path("/kaggle/input/competitions/hms-harmful-brain-activity-classification"),   
+                    Path("/kaggle/input/hms-harmful-brain-activity-classification")]
+    parser.add_argument("--data-dir", type=Path,
+                        default=next((p for p in kaggle_paths if (p / "train.csv").exists()), kaggle_paths[0]))     #Aangezien soms de paden niet werken
+    parser.add_argument("--max-train", type=int, default= 0, help="Limit examples for a quick classroom run; 0 uses all rows")  #Default = 0 zorgt voor alle data
+    parser.add_argument("--submission", action="store_true", default=True, help="Also predict the provided test EEGs")
+    args, _ = parser.parse_known_args()
+
+    full_train = pd.read_csv(args.data_dir / "train.csv")
+    folds = patient_folds(full_train)  #Folds functie oproepen in main
+
+
+    # Keep one annotated window per EEG for a fast, simple starting point.
+    train = full_train.drop_duplicates(subset="eeg_id").reset_index(drop=True)
+    if args.max_train > 0 and len(train) > args.max_train:
+        train = train.sample(n=args.max_train, random_state=42).reset_index(drop=True)
+
+    # Soft targets are the normalized expert votes; RF gaat nu werken op de soft labels
+    # Harde labels enkel voor accuracy en log loss
+    votes = train[TARGETS].to_numpy(dtype=float)
+    soft_targets = votes / votes.sum(axis=1, keepdims=True)
+    hard_targets = np.argmax(soft_targets, axis=1)
+
+    print("Extracting training EEG features...")
+    X = build_features(train, args.data_dir / "train_eegs", is_train=True)
+    print("Extracting training spectrogram features...") 
+    X = np.hstack([X, build_spectrogram_features(train, args.data_dir / "train_spectrograms", is_train=True)])
+    print(f"Feature matrix: {X.shape}")
+
+    # 5-fold cross-validation gegroepeerd per patient. Elke EEG exact 1x voorspeld door model dat patient nog niet heeft gezien
+    fold = train["patient_id"].map(folds).to_numpy()
+    oof = np.zeros_like(soft_targets)        # model predicties
+    oof_prior = np.zeros_like(soft_targets)  # referentie: gemiddelde verdeling van de stemmen van de train folds
+    rows = []
+    for k in range(N_FOLDS):
+        tr, va = fold != k, fold == k
+        # HGB op de zachte labels, is RF-regressor in het andere model
+        model = fit_model(X[tr], soft_targets[tr])
+        oof[va] = predict_model(model, X[va])
+        oof_prior[va] = soft_targets[tr].mean(axis=0)
+        rows.append({"fold": k, "n_val": int(va.sum()),
+                     "kl_prior": kl_div(soft_targets[va], oof_prior[va]),
+                     "kl_model": kl_div(soft_targets[va], oof[va]),
+                     "accuracy": accuracy_score(hard_targets[va], oof[va].argmax(axis=1))})
+        print(f"  fold {k}: n={rows[-1]['n_val']}, prior KL={rows[-1]['kl_prior']:.4f}, "
+              f"model KL={rows[-1]['kl_model']:.4f}")
+    per_fold = pd.DataFrame(rows)
+    
+    # van alles printen van alle folds
+    hi = votes.sum(axis=1) >= 10  # Net zoals template ook enkel rijen selecteren met meer dan 10 votes, aangezien er veel zijn met extreem weinig votes
+    kl_model, kl_prior = kl_div(soft_targets, oof), kl_div(soft_targets, oof_prior)
+    print(f"\nRows: {len(train)} from {train['patient_id'].nunique()} patients; "
+          f"{hi.sum()} rows with >= 10 votes")
+    print(f"Validation accuracy (consensus/majority class): {accuracy_score(hard_targets, oof.argmax(axis=1)):.4f}")
+    print(f"Validation log loss (hard labels): {log_loss(hard_targets, oof, labels=np.arange(6)):.4f}")
+    print(f"CV KL prior:  {kl_prior:.4f}")
+    print(f"CV KL model:  {kl_model:.4f}  (fold mean {per_fold.kl_model.mean():.4f} "
+          f"+- {per_fold.kl_model.std():.4f} sd)")
+    print(f"Gain vs prior: {1 - kl_model / kl_prior:.1%}")
+    print(f"CV KL on rows with >= 10 votes: prior {kl_div(soft_targets[hi], oof_prior[hi]):.4f}, "
+          f"model {kl_div(soft_targets[hi], oof[hi]):.4f}")
+
+    #Sectie toevoegen om niet manueel elke keer 2000 of 5000 in te voeren, deze waarden komen overeen met eerdere tests
+    all_eegs = full_train.drop_duplicates(subset="eeg_id").reset_index(drop=True)
+    for n_ref in (2000, 5000):
+        if len(train) <= n_ref:
+            continue
+        ref = train["eeg_id"].isin(all_eegs.sample(n=n_ref, random_state=42)["eeg_id"]).to_numpy()
+        print(f"\nOn the {n_ref} EEGs of the --max-train {n_ref} run: prior {kl_div(soft_targets[ref], oof_prior[ref]):.4f}, "
+              f"model {kl_div(soft_targets[ref], oof[ref]):.4f}, "
+              f">= 10 votes model {kl_div(soft_targets[ref & hi], oof[ref & hi]):.4f}")
+        print("  model KL per fold: " + ", ".join(
+            f"{kl_div(soft_targets[ref & (fold == k)], oof[ref & (fold == k)]):.4f}" for k in range(N_FOLDS)))
+
+    if args.submission:
+        print("Refitting on all selected training recordings...")
+        model = fit_model(X, soft_targets)  
+        test = pd.read_csv(args.data_dir / "test.csv")
+        print("Extracting test EEG features...")
+        X_test = build_features(test, args.data_dir / "test_eegs", is_train=False)
+        X_test = np.hstack([X_test, build_spectrogram_features(
+            test, args.data_dir / "test_spectrograms", is_train=False)])
+        pred = predict_model(model, X_test)
+        submission = pd.DataFrame(pred, columns=TARGETS)
+        submission.insert(0, "eeg_id", test["eeg_id"].to_numpy())
+        submission.to_csv("submission.csv", index=False)
+        print("Saved submission.csv")
+
+
+if __name__ == "__main__":
+    main()

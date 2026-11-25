@@ -507,4 +507,29 @@ On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.9257, >= 10 
 
 On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.9227, >= 10 votes model 0.6804
   model KL per fold: 0.9378, 0.9009, 0.9217, 0.9244, 0.9288
+
+
+
+############################## HGB MODEL IPV RF-REGRESSOR ####################################
+Extracted 17089 spectrograms
+Feature matrix: (17089, 360)
+  fold 0: n=3418, prior KL=1.3098, model KL=0.8658
+  fold 1: n=3418, prior KL=1.2853, model KL=0.8554
+  fold 2: n=3418, prior KL=1.2746, model KL=0.7764
+  fold 3: n=3418, prior KL=1.3090, model KL=0.8290
+  fold 4: n=3417, prior KL=1.2951, model KL=0.8853
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.5995
+Validation log loss (hard labels): 1.0753
+CV KL prior:  1.2947
+CV KL model:  0.8424  (fold mean 0.8424 +- 0.0421 sd)
+Gain vs prior: 34.9%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.6175
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.8450, >= 10 votes model 0.6061
+  model KL per fold: 0.8446, 0.8238, 0.8542, 0.8232, 0.8796
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.8390, >= 10 votes model 0.6221
+  model KL per fold: 0.8304, 0.8405, 0.8101, 0.8291, 0.8845
 """
