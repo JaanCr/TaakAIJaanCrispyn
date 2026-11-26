@@ -532,4 +532,88 @@ On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.8450, >= 10 
 
 On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.8390, >= 10 votes model 0.6221
   model KL per fold: 0.8304, 0.8405, 0.8101, 0.8291, 0.8845
+
+
+HGB OFFICIAL PUBLIC SCORE = 0.750740
+BASELINE OFFICIAL PUBLIC SCORE = 0.775028
+VOTES WEGEN OFFICIAL PUBLIC SCORE = 
+
+
+
+
+#################### VOTES WEGEN ####################
+Extracted 17089 spectrograms
+Feature matrix: (17089, 360)
+  fold 0: n=3418, prior KL=1.3098, model KL=0.8777
+  fold 1: n=3418, prior KL=1.2853, model KL=0.8686
+  fold 2: n=3418, prior KL=1.2746, model KL=0.8199
+  fold 3: n=3418, prior KL=1.3090, model KL=0.8472
+  fold 4: n=3417, prior KL=1.2951, model KL=0.8725
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.5846
+Validation log loss (hard labels): 1.1003
+CV KL prior:  1.2947
+CV KL model:  0.8572  (fold mean 0.8572 +- 0.0239 sd)
+Gain vs prior: 33.8%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.5520
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.8624, >= 10 votes model 0.5373
+  model KL per fold: 0.8496, 0.8462, 0.9136, 0.8374, 0.8668
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.8482, >= 10 votes model 0.5542
+  model KL per fold: 0.8378, 0.8437, 0.8434, 0.8410, 0.8753
+
+  
+
+
+
+##################### MET GEWOGEN EXTRA EEG WINDOWS #############################
+Extracted 19905 spectrograms
+  fold 0: n=3418, prior KL=1.3098, model KL=0.8509, model KL >= 10 votes=0.5646
+  fold 1: n=3418, prior KL=1.2853, model KL=0.8453, model KL >= 10 votes=0.5332
+  fold 2: n=3418, prior KL=1.2746, model KL=0.7899, model KL >= 10 votes=0.4991
+  fold 3: n=3418, prior KL=1.3090, model KL=0.8197, model KL >= 10 votes=0.5697
+  fold 4: n=3417, prior KL=1.2951, model KL=0.8757, model KL >= 10 votes=0.5658
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.5965
+Validation log loss (hard labels): 1.0741
+CV KL prior:  1.2947
+CV KL model:  0.8363  (fold mean 0.8363 +- 0.0327 sd)
+Gain vs prior: 35.4%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.5470
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.8396, >= 10 votes model 0.5291
+  model KL per fold: 0.8308, 0.8190, 0.8876, 0.7882, 0.8744
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.8291, >= 10 votes model 0.5501
+  model KL per fold: 0.8118, 0.8166, 0.8229, 0.8109, 0.8838
+
+
+
+
+
+###################### MET LR SYMMETRIE ###################
+Feature matrix: (17089, 360)
+Training windows: 17089 first + 0 extra (max 1 per EEG, >= 10 s apart); mirroring: True
+  fold 0: n=3418, prior KL=1.3098, model KL=0.8492, model KL >= 10 votes=0.5475
+  fold 1: n=3418, prior KL=1.2853, model KL=0.8248, model KL >= 10 votes=0.4937
+  fold 2: n=3418, prior KL=1.2746, model KL=0.7804, model KL >= 10 votes=0.4870
+  fold 3: n=3418, prior KL=1.3090, model KL=0.7873, model KL >= 10 votes=0.5434
+  fold 4: n=3417, prior KL=1.2951, model KL=0.8455, model KL >= 10 votes=0.5381
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.6035
+Validation log loss (hard labels): 1.0557
+CV KL prior:  1.2947
+CV KL model:  0.8174  (fold mean 0.8174 +- 0.0321 sd)
+Gain vs prior: 36.9%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.5227
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.8234, >= 10 votes model 0.5008
+  model KL per fold: 0.8151, 0.8068, 0.8621, 0.7848, 0.8499
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.8077, >= 10 votes model 0.5203
+  model KL per fold: 0.8114, 0.7916, 0.8047, 0.7779, 0.8527
 """

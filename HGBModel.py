@@ -173,6 +173,66 @@ def fit_model(X, Y, row_weight=None):
     return model.fit(Xe, ye, sample_weight=we)
 
 
+# Gespiegelde elektroden en spectogrammen meegeven, deze dan ook trainen en het gewogen gemiddelde pakken van de
+# standaard configuratie en de gespiegelde configuratie 
+MIRROR_ELECTRODE = {"Fp1": "Fp2", "F7": "F8", "T3": "T4", "T5": "T6", "O1": "O2", "F3": "F4", "C3": "C4", "P3": "P4"}
+MIRROR_ELECTRODE.update({v: k for k, v in MIRROR_ELECTRODE.items()})
+MIRROR_REGION = {"LL": "RL", "RL": "LL", "LP": "RP", "RP": "LP"}
+
+
+# Namen van de "nieuwe" features opstellen zodat ze gebruikt kunnen worden door andere functies
+def feature_names():
+    """[STEP 8] Names of the 360 features, in the order extract_features() + spectrogram_features() produce them."""
+    bands = [f"{lo}-{hi}Hz" for lo, hi in BANDS]
+    names = []
+    for a, b in BIPOLAR:  
+        names += [f"{a}-{b}_{stat}" for stat in ("mean", "std", "ptp")] + [f"{a}-{b}_{band}" for band in bands]
+    names += [f"{a}-{b}_50s_{band}" for a, b in BIPOLAR for band in bands] 
+    for r in REGIONS: 
+        for band in SPEC_BANDS:
+            names += [f"spec_{r}_{band}_{stat}" for stat in ("mean", "std", "min", "max")]
+    names += [f"spec_{r}_{band}_rel" for r in REGIONS for band in SPEC_BANDS]
+    for band in SPEC_BANDS:
+        names += [f"spec_asym_lat_{band}", f"spec_asym_par_{band}"]
+    return names
+
+
+# EEG features: signaal van paar a-b wordt dat van het gespiegelde paar
+# Spectogram features: regio LL <-> RL en LP <-> RP
+def mirror_map():
+    names = feature_names()
+    position = {n: i for i, n in enumerate(names)}
+    index, sign = [], []
+    for n in names:
+        if n.startswith("spec_asym"):
+            index.append(position[n]); sign.append(-1.0)
+        elif n.startswith("spec_"):
+            _, r, rest = n.split("_", 2)
+            index.append(position[f"spec_{MIRROR_REGION[r]}_{rest}"]); sign.append(1.0)
+        else:
+            pair, rest = n.split("_", 1)
+            a, b = pair.split("-", 1)
+            index.append(position[f"{MIRROR_ELECTRODE[a]}-{MIRROR_ELECTRODE[b]}_{rest}"]); sign.append(1.0)
+    return np.array(index), np.array(sign)
+
+
+# Gespiegelde feature-matrix 
+def mirror(X):
+    index, sign = mirror_map()
+    return X[:, index] * sign
+
+
+# Training set + gespiegeld en dan beide wegen met factor 1/2
+def add_mirrored(X, Y, w):
+    return np.vstack([X, mirror(X)]), np.vstack([Y, Y]), np.concatenate([w, w]) / 2
+
+
+# Gemiddelde van de predictions van de features
+def predict_tta(model, X, use_mirror):
+    p = predict_model(model, X)
+    return (p + predict_model(model, mirror(X))) / 2 if use_mirror else p
+
+
 # Aantal stemmen van het window / aantal windows gebruikt voor specifieke EEG. En dan gescaleerd zodat gewichten optellen tot aantal EEG's
 def window_weights(n_votes, n_windows, n_eegs):
     w = n_votes / n_windows
@@ -240,8 +300,10 @@ def main():
     parser.add_argument("--data-dir", type=Path,
                         default=next((p for p in kaggle_paths if (p / "train.csv").exists()), kaggle_paths[0]))     #Aangezien soms de paden niet werken
     parser.add_argument("--max-train", type=int, default= 0, help="Limit examples for a quick classroom run; 0 uses all rows")  #Default = 0 zorgt voor alle data
-    parser.add_argument("--max-win", type=int, default=5, help="Labelled windows per EEG used for training")
+    parser.add_argument("--max-win", type=int, default=1, help="Labelled windows per EEG used for training")        #Even max-win op 1 zetten, meerdere windows had amper invloed
     parser.add_argument("--min-spacing", type=float, default=10.0, help="Minimum seconds between chosen windows")   #hier 10 seconden instellen als minimum tijd tussen 2 windows van dezelfde EEG
+    parser.add_argument("--mirror", action=argparse.BooleanOptionalAction, default=True,
+                        help="Add left-right mirrored copies to the training data and average predictions over both")
     parser.add_argument("--submission", action="store_true", default=True, help="Also predict the provided test EEGs")
     args, _ = parser.parse_known_args()
 
@@ -271,14 +333,13 @@ def main():
     # Extra gelabelde windows, ENKEL VOOR TRAINING want evaluatie gebeurt op eerste window
     extra, n_windows = select_windows(full_train, train, args.max_win, args.min_spacing)
     print(f"Training windows: {len(train)} first + {len(extra)} extra (max {args.max_win} per EEG, "
-          f">= {args.min_spacing:g} s apart)")
+          f">= {args.min_spacing:g} s apart); mirroring: {args.mirror}")  # [STEP 8]
     if len(extra):
         X_extra = np.hstack([build_features(extra, args.data_dir / "train_eegs", is_train=True),
                              build_spectrogram_features(extra, args.data_dir / "train_spectrograms", is_train=True)])
     else:
         X_extra = np.zeros((0, X.shape[1]), dtype=X.dtype)
     votes_extra = extra[TARGETS].to_numpy(dtype=float).reshape(-1, len(TARGETS))
-    # All training rows: first windows first (same order as before), then the extra windows.
     X_all = np.vstack([X, X_extra])
     Y_all = np.vstack([soft_targets, votes_extra / votes_extra.sum(axis=1, keepdims=True)])
     n_votes_all = np.concatenate([n_votes, votes_extra.sum(axis=1)])
@@ -296,9 +357,12 @@ def main():
         tr, va = fold != k, fold == k
         # HGB op de zachte labels, is RF-regressor in het andere model
         t_all = fold_all != k
+        Xt, Yt = X_all[t_all], Y_all[t_all]
         wt = window_weights(n_votes_all[t_all], n_win_all[t_all], (t_all & is_first).sum())
-        model = fit_model(X_all[t_all], Y_all[t_all], wt)
-        oof[va] = predict_model(model, X[va])
+        if args.mirror:
+            Xt, Yt, wt = add_mirrored(Xt, Yt, wt)
+        model = fit_model(Xt, Yt, wt)
+        oof[va] = predict_tta(model, X[va], args.mirror)
         oof_prior[va] = soft_targets[tr].mean(axis=0)
         rows.append({"fold": k, "n_val": int(va.sum()),
                      "kl_prior": kl_div(soft_targets[va], oof_prior[va]),
@@ -337,13 +401,16 @@ def main():
 
     if args.submission:
         print("Refitting on all selected training recordings...")
-        model = fit_model(X_all, Y_all, window_weights(n_votes_all, n_win_all, len(X)))
+        Xt, Yt, wt = X_all, Y_all, window_weights(n_votes_all, n_win_all, len(X))
+        if args.mirror:
+            Xt, Yt, wt = add_mirrored(Xt, Yt, wt)
+        model = fit_model(Xt, Yt, wt)
         test = pd.read_csv(args.data_dir / "test.csv")
         print("Extracting test EEG features...")
         X_test = build_features(test, args.data_dir / "test_eegs", is_train=False)
-        X_test = np.hstack([X_test, build_spectrogram_features(
+        X_test = np.hstack([X_test, build_spectrogram_features( 
             test, args.data_dir / "test_spectrograms", is_train=False)])
-        pred = predict_model(model, X_test)
+        pred = predict_tta(model, X_test, args.mirror)
         submission = pd.DataFrame(pred, columns=TARGETS)
         submission.insert(0, "eeg_id", test["eeg_id"].to_numpy())
         submission.to_csv("submission.csv", index=False)
