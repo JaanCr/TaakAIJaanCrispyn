@@ -31,6 +31,7 @@ BIPOLAR = [("Fp1", "F7"), ("F7", "T3"), ("T3", "T5"), ("T5", "O1"),   # left lat
            ("Fp2", "F4"), ("F4", "C4"), ("C4", "P4"), ("P4", "O2")]   # right parasagittal (RP)
 REGIONS = ["LL", "RL", "LP", "RP"]      #De 4 regios van de spectogrammen
 SPEC_BANDS = {"delta": (0.5, 4), "theta": (4, 8), "alpha": (8, 13), "beta": (13, 20)}
+HIGH_VOTES = 10     # Rijen met dit aantal stemmen zullen meer door wegen
 N_FOLDS = 5
 
 
@@ -168,9 +169,10 @@ def fit_model(X, Y, row_weight=None):
     Xe, ye, we = expand(X, Y)
 
     # 1 gewicht per trainingsrij. ELke kopie van een rij wordt proportioneel tov aantal stemmen voor die bepaalde klasse
-    if row_weight is not None:  # [STEP 6] same repeat-and-drop as in expand(), applied to the row weights
+    if row_weight is not None: 
         we = we * np.repeat(row_weight, Y.shape[1])[Y.reshape(-1) > 0]
-    return model.fit(Xe, ye, sample_weight=we)
+    keep = we > 0 
+    return model.fit(Xe[keep], ye[keep], sample_weight=we[keep])
 
 
 # Gespiegelde elektroden en spectogrammen meegeven, deze dan ook trainen en het gewogen gemiddelde pakken van de
@@ -231,6 +233,11 @@ def add_mirrored(X, Y, w):
 def predict_tta(model, X, use_mirror):
     p = predict_model(model, X)
     return (p + predict_model(model, mirror(X))) / 2 if use_mirror else p
+
+
+# Per rij een vermenigvuldiging doen, 1 voor HIGH_VOTES en low_factor voor low votes
+def trust(n_votes, low_vote_factor):
+    return np.where(n_votes >= HIGH_VOTES, 1.0, low_vote_factor)
 
 
 # Aantal stemmen van het window / aantal windows gebruikt voor specifieke EEG. En dan gescaleerd zodat gewichten optellen tot aantal EEG's
@@ -302,6 +309,8 @@ def main():
     parser.add_argument("--max-train", type=int, default= 0, help="Limit examples for a quick classroom run; 0 uses all rows")  #Default = 0 zorgt voor alle data
     parser.add_argument("--max-win", type=int, default=1, help="Labelled windows per EEG used for training")        #Even max-win op 1 zetten, meerdere windows had amper invloed
     parser.add_argument("--min-spacing", type=float, default=10.0, help="Minimum seconds between chosen windows")   #hier 10 seconden instellen als minimum tijd tussen 2 windows van dezelfde EEG
+    parser.add_argument("--low-vote-factor", type=float, default=0.2,
+                        help="Multiply the weight of rows with fewer than 10 votes by this factor (0 = leave them out)")
     parser.add_argument("--mirror", action=argparse.BooleanOptionalAction, default=True,
                         help="Add left-right mirrored copies to the training data and average predictions over both")
     parser.add_argument("--submission", action="store_true", default=True, help="Also predict the provided test EEGs")
@@ -332,8 +341,9 @@ def main():
 
     # Extra gelabelde windows, ENKEL VOOR TRAINING want evaluatie gebeurt op eerste window
     extra, n_windows = select_windows(full_train, train, args.max_win, args.min_spacing)
+    print(f"Low-vote factor: {args.low_vote_factor:g} (rows with < {HIGH_VOTES} votes)") 
     print(f"Training windows: {len(train)} first + {len(extra)} extra (max {args.max_win} per EEG, "
-          f">= {args.min_spacing:g} s apart); mirroring: {args.mirror}")  # [STEP 8]
+          f">= {args.min_spacing:g} s apart); mirroring: {args.mirror}")
     if len(extra):
         X_extra = np.hstack([build_features(extra, args.data_dir / "train_eegs", is_train=True),
                              build_spectrogram_features(extra, args.data_dir / "train_spectrograms", is_train=True)])
@@ -352,13 +362,14 @@ def main():
     oof = np.zeros_like(soft_targets)        # model predicties
     oof_prior = np.zeros_like(soft_targets)  # referentie: gemiddelde verdeling van de stemmen van de train folds
     rows = []
-    hi = votes.sum(axis=1) >= 10        # Voor rijen met minstens 10 votes
+    hi = votes.sum(axis=1) >= HIGH_VOTES      # Voor rijen met minstens 10 votes
     for k in range(N_FOLDS):
         tr, va = fold != k, fold == k
         # HGB op de zachte labels, is RF-regressor in het andere model
         t_all = fold_all != k
         Xt, Yt = X_all[t_all], Y_all[t_all]
-        wt = window_weights(n_votes_all[t_all], n_win_all[t_all], (t_all & is_first).sum())
+        trusted_votes = n_votes_all[t_all] * trust(n_votes_all[t_all], args.low_vote_factor)  # [STEP 9]
+        wt = window_weights(trusted_votes, n_win_all[t_all], (t_all & is_first).sum())  # [STEP 9] was n_votes_all
         if args.mirror:
             Xt, Yt, wt = add_mirrored(Xt, Yt, wt)
         model = fit_model(Xt, Yt, wt)
@@ -401,7 +412,8 @@ def main():
 
     if args.submission:
         print("Refitting on all selected training recordings...")
-        Xt, Yt, wt = X_all, Y_all, window_weights(n_votes_all, n_win_all, len(X))
+        trusted_votes = n_votes_all * trust(n_votes_all, args.low_vote_factor)
+        Xt, Yt, wt = X_all, Y_all, window_weights(trusted_votes, n_win_all, len(X))
         if args.mirror:
             Xt, Yt, wt = add_mirrored(Xt, Yt, wt)
         model = fit_model(Xt, Yt, wt)
