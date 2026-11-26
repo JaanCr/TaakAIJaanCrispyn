@@ -1,11 +1,3 @@
-"""HMS EEG classification: simple scikit-learn teaching baseline.
-
-Run in a Kaggle notebook with the HMS competition dataset attached, or locally:
-    python hms_sklearn_starter.py --data-dir /path/to/hms-harmful-brain-activity-classification
-
-Requires: numpy, pandas, scipy, scikit-learn, pyarrow.
-This is a teaching baseline, not a competitive Kaggle solution.
-"""
 import argparse
 import warnings
 from pathlib import Path
@@ -17,6 +9,7 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import accuracy_score, log_loss
 from sklearn.model_selection import GroupKFold #Juist zoals de baseline K-fold gaan gebruiken
 from joblib import Parallel, delayed    # parallell reading zodat alle eeg's tesamen sneller gelezen kunnen worden
+from scipy.signal import butter, sosfiltfilt, welch
 
 TARGETS = ["seizure_vote", "lpd_vote", "gpd_vote", "lrda_vote", "grda_vote", "other_vote"]
 FS = 200
@@ -32,16 +25,14 @@ BIPOLAR = [("Fp1", "F7"), ("F7", "T3"), ("T3", "T5"), ("T5", "O1"),   # left lat
 REGIONS = ["LL", "RL", "LP", "RP"]      #De 4 regios van de spectogrammen
 SPEC_BANDS = {"delta": (0.5, 4), "theta": (4, 8), "alpha": (8, 13), "beta": (13, 20)}
 HIGH_VOTES = 10     # Rijen met dit aantal stemmen zullen meer door wegen
+BANDPASS_SOS = butter(4, [0.5, 20.0], btype="bandpass", fs=FS, output="sos")
+BANDPASS_CLIP = 1024.0
 N_FOLDS = 5
 
 
 
-def extract_features(eeg_path, offset_seconds=0.0):
-    """Extract features from the central 10 s of a 50 s annotated segment.
-
-    train.csv offsets refer to the START of each 50 s segment; the labels
-    concern its central 10 s. Test EEG files are exactly 50 s long.
-    """
+# Bandpass True geeft filtering van 0.5 to 20 HZ over volledige 50 seconden, later de centrale 10 er uit knippen
+def extract_features(eeg_path, offset_seconds=0.0, bandpass=False):
     frame = pd.read_parquet(eeg_path)
     channels = CHANNELS             # 10 kanalen gebruiken om de bipolaire paren op te stellen
     for c in channels:
@@ -78,22 +69,24 @@ def extract_features(eeg_path, offset_seconds=0.0):
 
     for a, b in BIPOLAR:
         x = segment[:, col[a]] - segment[:, col[b]]
+        x50 = context[:, col[a]] - context[:, col[b]]
+        if bandpass:  # Hier de filtering uitvoeren en dan verder zoals voortaan
+            x50 = np.clip(sosfiltfilt(BANDPASS_SOS, x50), -BANDPASS_CLIP, BANDPASS_CLIP)
+            x = x50[20 * FS:30 * FS]
         features.extend([np.mean(x), np.std(x), np.ptp(x)])
         frequencies, psd = welch(x, fs=FS, nperseg=min(800, len(x)))    #800 samples = 4 s segmenten -> 0.25 Hz Tussen frequency bins, want anders zou er maar 1 zitten in de eerste subband van delta
         for low, high in BANDS:
             mask = (frequencies >= low) & (frequencies < high)
             features.append(np.log1p(np.sum(psd[mask])))
 
-        #Hetzelfde doen als bij de 10 seconden windows maar dan voor de 50 seconden windows 
-        x50 = context[:, col[a]] - context[:, col[b]]
+        #Hetzelfde doen als bij de 10 seconden windows maar dan voor de 50 seconden windows
         frequencies, psd = welch(x50, fs=FS, nperseg=800)
         for low, high in BANDS:
             mask = (frequencies >= low) & (frequencies < high)
             context_features.append(np.log1p(np.sum(psd[mask])))
-
     return np.asarray(features + context_features, dtype=np.float32) 
 
-
+ 
 
 # 88 features van de 10 min spectogrammen nemen, exact hetzelfde zoals in de baseline
 # Per regio (4 zones) en per band mean, std, min en max over de tijd
@@ -154,9 +147,9 @@ def expand(X, Y):
     keep = wr > 0
     return Xr[keep], yr[keep], wr[keep]
 
-def build_features(metadata, eeg_folder, is_train=True):
+def build_features(metadata, eeg_folder, is_train=True, bandpass=False):
     jobs = (delayed(extract_features)(eeg_folder / f"{row.eeg_id}.parquet",
-                                      row.eeg_label_offset_seconds if is_train else 0.0)
+                                      row.eeg_label_offset_seconds if is_train else 0.0, bandpass)
             for row in metadata.itertuples(index=False))
     X = Parallel(n_jobs=-1, batch_size=64, verbose=5)(jobs)
     print(f"  Extracted {len(X)} recordings")
@@ -309,6 +302,8 @@ def main():
     parser.add_argument("--max-train", type=int, default= 0, help="Limit examples for a quick classroom run; 0 uses all rows")  #Default = 0 zorgt voor alle data
     parser.add_argument("--max-win", type=int, default=1, help="Labelled windows per EEG used for training")        #Even max-win op 1 zetten, meerdere windows had amper invloed
     parser.add_argument("--min-spacing", type=float, default=10.0, help="Minimum seconds between chosen windows")   #hier 10 seconden instellen als minimum tijd tussen 2 windows van dezelfde EEG
+    parser.add_argument("--bandpass", action=argparse.BooleanOptionalAction, default=True,
+                        help="Filter the bipolar EEG signals 0.5-20 Hz and clip them at +-1024 before the features")
     parser.add_argument("--low-vote-factor", type=float, default=0.2,
                         help="Multiply the weight of rows with fewer than 10 votes by this factor (0 = leave them out)")
     parser.add_argument("--mirror", action=argparse.BooleanOptionalAction, default=True,
@@ -334,18 +329,20 @@ def main():
     n_votes = votes.sum(axis=1)     #Aantal expert votes per rij
 
     print("Extracting training EEG features...")
-    X = build_features(train, args.data_dir / "train_eegs", is_train=True)
+    print(f"Band-pass filter 0.5-20 Hz + clip +-{BANDPASS_CLIP:g}: {args.bandpass}")
+    X = build_features(train, args.data_dir / "train_eegs", is_train=True, bandpass=args.bandpass)
     print("Extracting training spectrogram features...") 
     X = np.hstack([X, build_spectrogram_features(train, args.data_dir / "train_spectrograms", is_train=True)])
     print(f"Feature matrix: {X.shape}")
 
     # Extra gelabelde windows, ENKEL VOOR TRAINING want evaluatie gebeurt op eerste window
     extra, n_windows = select_windows(full_train, train, args.max_win, args.min_spacing)
-    print(f"Low-vote factor: {args.low_vote_factor:g} (rows with < {HIGH_VOTES} votes)") 
+    print(f"Low-vote factor: {args.low_vote_factor:g} (rows with < {HIGH_VOTES} votes)")  
     print(f"Training windows: {len(train)} first + {len(extra)} extra (max {args.max_win} per EEG, "
           f">= {args.min_spacing:g} s apart); mirroring: {args.mirror}")
     if len(extra):
-        X_extra = np.hstack([build_features(extra, args.data_dir / "train_eegs", is_train=True),
+        X_extra = np.hstack([build_features(extra, args.data_dir / "train_eegs", is_train=True,
+                                            bandpass=args.bandpass), 
                              build_spectrogram_features(extra, args.data_dir / "train_spectrograms", is_train=True)])
     else:
         X_extra = np.zeros((0, X.shape[1]), dtype=X.dtype)
@@ -368,8 +365,8 @@ def main():
         # HGB op de zachte labels, is RF-regressor in het andere model
         t_all = fold_all != k
         Xt, Yt = X_all[t_all], Y_all[t_all]
-        trusted_votes = n_votes_all[t_all] * trust(n_votes_all[t_all], args.low_vote_factor)  # [STEP 9]
-        wt = window_weights(trusted_votes, n_win_all[t_all], (t_all & is_first).sum())  # [STEP 9] was n_votes_all
+        trusted_votes = n_votes_all[t_all] * trust(n_votes_all[t_all], args.low_vote_factor)
+        wt = window_weights(trusted_votes, n_win_all[t_all], (t_all & is_first).sum()) 
         if args.mirror:
             Xt, Yt, wt = add_mirrored(Xt, Yt, wt)
         model = fit_model(Xt, Yt, wt)
@@ -383,9 +380,8 @@ def main():
         print(f"  fold {k}: n={rows[-1]['n_val']}, prior KL={rows[-1]['kl_prior']:.4f}, "
               f"model KL={rows[-1]['kl_model']:.4f}, model KL >= 10 votes={rows[-1]['kl_model_hi']:.4f}")
     per_fold = pd.DataFrame(rows)
-    
+
     # van alles printen van alle folds
-    hi = votes.sum(axis=1) >= 10  # Net zoals template ook enkel rijen selecteren met meer dan 10 votes, aangezien er veel zijn met extreem weinig votes
     kl_model, kl_prior = kl_div(soft_targets, oof), kl_div(soft_targets, oof_prior)
     print(f"\nRows: {len(train)} from {train['patient_id'].nunique()} patients; "
           f"{hi.sum()} rows with >= 10 votes")
@@ -415,14 +411,14 @@ def main():
         trusted_votes = n_votes_all * trust(n_votes_all, args.low_vote_factor)
         Xt, Yt, wt = X_all, Y_all, window_weights(trusted_votes, n_win_all, len(X))
         if args.mirror:
-            Xt, Yt, wt = add_mirrored(Xt, Yt, wt)
+            Xt, Yt, wt = add_mirrored(Xt, Yt, wt) 
         model = fit_model(Xt, Yt, wt)
         test = pd.read_csv(args.data_dir / "test.csv")
         print("Extracting test EEG features...")
-        X_test = build_features(test, args.data_dir / "test_eegs", is_train=False)
+        X_test = build_features(test, args.data_dir / "test_eegs", is_train=False, bandpass=args.bandpass)
         X_test = np.hstack([X_test, build_spectrogram_features( 
             test, args.data_dir / "test_spectrograms", is_train=False)])
-        pred = predict_tta(model, X_test, args.mirror)
+        pred = predict_tta(model, X_test, args.mirror)  
         submission = pd.DataFrame(pred, columns=TARGETS)
         submission.insert(0, "eeg_id", test["eeg_id"].to_numpy())
         submission.to_csv("submission.csv", index=False)
