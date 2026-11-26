@@ -23,12 +23,25 @@ BIPOLAR = [("Fp1", "F7"), ("F7", "T3"), ("T3", "T5"), ("T5", "O1"),   # left lat
            ("Fp1", "F3"), ("F3", "C3"), ("C3", "P3"), ("P3", "O1"),   # left parasagittal (LP)
            ("Fp2", "F4"), ("F4", "C4"), ("C4", "P4"), ("P4", "O2")]   # right parasagittal (RP)
 REGIONS = ["LL", "RL", "LP", "RP"]      #De 4 regios van de spectogrammen
-SPEC_BANDS = {"delta": (0.5, 4), "theta": (4, 8), "alpha": (8, 13), "beta": (13, 20)}
+# Delta band van de spectrogrammen ook opsplitsen in 4 banden, net zoals bij de EEG features (gaf daar grote winst)
+SPEC_BANDS = {"0.5-1Hz": (0.5, 1), "1-2Hz": (1, 2), "2-3Hz": (2, 3), "3-4Hz": (3, 4),
+              "theta": (4, 8), "alpha": (8, 13), "beta": (13, 20)}
 HIGH_VOTES = 10     # Rijen met dit aantal stemmen zullen meer door wegen
 BANDPASS_SOS = butter(4, [0.5, 20.0], btype="bandpass", fs=FS, output="sos")
 BANDPASS_CLIP = 1024.0
+# Periodiciteit: autocorrelatie bekijken bij vertragingen van 0.25 tot 2 s (= herhaling aan 0.5 tot 4 Hz)
+PERIOD_LAGS = (int(0.25 * FS), int(2.0 * FS))
 N_FOLDS = 5
 
+
+
+# Genormaliseerde autocorrelatie van een signaal (via FFT), voor vertragingen 0 tot max_lag samples
+# Waarde 1 bij vertraging 0, dicht bij 1 bij een vertraging waarop het signaal zich herhaalt
+def autocorrelation(x, max_lag):
+    x = x - x.mean()
+    f = np.fft.rfft(x, n=2 * len(x))
+    r = np.fft.irfft(f * np.conj(f))[:max_lag + 1]
+    return r / r[0] if r[0] > 0 else np.zeros(max_lag + 1)
 
 
 # Bandpass True geeft filtering van 0.5 to 20 HZ over volledige 50 seconden, later de centrale 10 er uit knippen
@@ -66,8 +79,9 @@ def extract_features(eeg_path, offset_seconds=0.0, bandpass=False):
     col = {c: j for j, c in enumerate(channels)}
     features = []
     context_features = []
+    acf = {(r, w): [] for r in REGIONS for w in ("10s", "50s")}   # autocorrelaties per regio en per window
 
-    for a, b in BIPOLAR:
+    for i, (a, b) in enumerate(BIPOLAR):
         x = segment[:, col[a]] - segment[:, col[b]]
         x50 = context[:, col[a]] - context[:, col[b]]
         if bandpass:  # Hier de filtering uitvoeren en dan verder zoals voortaan
@@ -84,7 +98,30 @@ def extract_features(eeg_path, offset_seconds=0.0, bandpass=False):
         for low, high in BANDS:
             mask = (frequencies >= low) & (frequencies < high)
             context_features.append(np.log1p(np.sum(psd[mask])))
-    return np.asarray(features + context_features, dtype=np.float32) 
+
+        # Periodiciteit: autocorrelatie van het gefilterde signaal (zonder drift en ruis), per regio verzamelen
+        # BIPOLAR staat in de volgorde LL, RL, LP, RP met telkens 4 ketens, dus regio = REGIONS[i // 4]
+        xf = x50 if bandpass else sosfiltfilt(BANDPASS_SOS, x50)
+        acf[(REGIONS[i // 4], "10s")].append(autocorrelation(xf[20 * FS:30 * FS], PERIOD_LAGS[1]))
+        acf[(REGIONS[i // 4], "50s")].append(autocorrelation(xf, PERIOD_LAGS[1]))
+
+    # Per regio en window: gemiddelde autocorrelatie van de 4 ketens, dan enkel de echte pieken tussen 0.25 en 2 s
+    # Sterkte = hoogte van de hoogste piek (hoe regelmatig)
+    # Frequentie = 1 / vertraging van de EERSTE piek die minstens 90% van de hoogste haalt (hoe snel), anders zou een
+    # veelvoud van de periode (bv. 2 keer de periode) gekozen kunnen worden
+    period_features = []
+    lags = np.arange(PERIOD_LAGS[0], PERIOD_LAGS[1] + 1)
+    for r in REGIONS:
+        for w in ("10s", "50s"):
+            r_mean = np.mean(acf[(r, w)], axis=0)
+            peaks = lags[(r_mean[lags] >= r_mean[lags - 1]) & (r_mean[lags] >= r_mean[np.minimum(lags + 1, len(r_mean) - 1)])]
+            if len(peaks) == 0:
+                period_features.extend([0.0, 0.0])      # geen herhaling gevonden
+                continue
+            strength = r_mean[peaks].max()
+            first = peaks[np.argmax(r_mean[peaks] >= 0.9 * strength)]
+            period_features.extend([strength, FS / first])
+    return np.asarray(features + context_features + period_features, dtype=np.float32) 
 
  
 
@@ -183,6 +220,7 @@ def feature_names():
     for a, b in BIPOLAR:  
         names += [f"{a}-{b}_{stat}" for stat in ("mean", "std", "ptp")] + [f"{a}-{b}_{band}" for band in bands]
     names += [f"{a}-{b}_50s_{band}" for a, b in BIPOLAR for band in bands] 
+    names += [f"per_{r}_{w}_{stat}" for r in REGIONS for w in ("10s", "50s") for stat in ("strength", "freq")]
     for r in REGIONS: 
         for band in SPEC_BANDS:
             names += [f"spec_{r}_{band}_{stat}" for stat in ("mean", "std", "min", "max")]
@@ -204,6 +242,9 @@ def mirror_map():
         elif n.startswith("spec_"):
             _, r, rest = n.split("_", 2)
             index.append(position[f"spec_{MIRROR_REGION[r]}_{rest}"]); sign.append(1.0)
+        elif n.startswith("per_"):    
+            _, r, rest = n.split("_", 2)
+            index.append(position[f"per_{MIRROR_REGION[r]}_{rest}"]); sign.append(1.0)
         else:
             pair, rest = n.split("_", 1)
             a, b = pair.split("-", 1)

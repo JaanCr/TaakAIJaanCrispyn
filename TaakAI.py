@@ -620,7 +620,7 @@ On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.8077, >= 10 
 
 
 
-###################### LOW FACTOR = 0.2 EN HIGH FACTOR = 1
+###################### LOW FACTOR = 0.2 EN HIGH FACTOR = 1 #########################"
 Low-vote factor: 0.2 (rows with < 10 votes)
 Training windows: 17089 first + 0 extra (max 1 per EEG, >= 10 s apart); mirroring: True
   fold 0: n=3418, prior KL=1.3098, model KL=0.9430, model KL >= 10 votes=0.5233
@@ -642,4 +642,56 @@ On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.9145, >= 10 
 
 On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.8953, >= 10 votes model 0.4961
   model KL per fold: 0.8974, 0.8830, 0.9062, 0.8698, 0.9203
+
+
+######################## BANDPASS EN BIPOLAIRE CLIPPING #############################
+Extracted 17089 spectrograms
+Feature matrix: (17089, 360)
+Low-vote factor: 0.2 (rows with < 10 votes)
+Training windows: 17089 first + 0 extra (max 1 per EEG, >= 10 s apart); mirroring: True
+  fold 0: n=3418, prior KL=1.3098, model KL=0.9508, model KL >= 10 votes=0.5215
+  fold 1: n=3418, prior KL=1.2853, model KL=0.9131, model KL >= 10 votes=0.4593
+  fold 2: n=3418, prior KL=1.2746, model KL=0.8884, model KL >= 10 votes=0.4502
+  fold 3: n=3418, prior KL=1.3090, model KL=0.8796, model KL >= 10 votes=0.5181
+  fold 4: n=3417, prior KL=1.2951, model KL=0.9288, model KL >= 10 votes=0.5043
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.5574
+Validation log loss (hard labels): 1.1557
+CV KL prior:  1.2947
+CV KL model:  0.9121  (fold mean 0.9121 +- 0.0291 sd)
+Gain vs prior: 29.6%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.4917
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.9147, >= 10 votes model 0.4755
+  model KL per fold: 0.8885, 0.9127, 0.9869, 0.8642, 0.9235
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.8948, >= 10 votes model 0.4908
+  model KL per fold: 0.9074, 0.8771, 0.9066, 0.8632, 0.9197
+
+
+
+########################### FIJNERE DELTA SPEC EN PERIODICITEIT LPD GPD ###########################
+Feature matrix: (17089, 442)
+Low-vote factor: 0.2 (rows with < 10 votes)
+Training windows: 17089 first + 0 extra (max 1 per EEG, >= 10 s apart); mirroring: True
+  fold 0: n=3418, prior KL=1.3098, model KL=0.9262, model KL >= 10 votes=0.4972
+  fold 1: n=3418, prior KL=1.2853, model KL=0.8965, model KL >= 10 votes=0.4410
+  fold 2: n=3418, prior KL=1.2746, model KL=0.8558, model KL >= 10 votes=0.4311
+  fold 3: n=3418, prior KL=1.3090, model KL=0.8747, model KL >= 10 votes=0.4992
+  fold 4: n=3417, prior KL=1.2951, model KL=0.9049, model KL >= 10 votes=0.4819
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.5668
+Validation log loss (hard labels): 1.1320
+CV KL prior:  1.2947
+CV KL model:  0.8916  (fold mean 0.8916 +- 0.0272 sd)
+Gain vs prior: 31.1%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.4711
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.8929, >= 10 votes model 0.4481
+  model KL per fold: 0.8651, 0.9067, 0.9416, 0.8486, 0.9033
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.8724, >= 10 votes model 0.4666
+  model KL per fold: 0.8825, 0.8626, 0.8731, 0.8463, 0.8972
 """
