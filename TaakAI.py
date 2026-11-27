@@ -694,4 +694,31 @@ On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.8929, >= 10 
 
 On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.8724, >= 10 votes model 0.4666
   model KL per fold: 0.8825, 0.8626, 0.8731, 0.8463, 0.8972
+
+
+
+######################### LOW VOTE FACTOR = 0.1 ###################################
+ Extracted 17089 spectrograms
+Feature matrix: (17089, 442)
+Low-vote factor: 0.1 (rows with < 10 votes)
+Training windows: 17089 first + 0 extra (max 1 per EEG, >= 10 s apart); mirroring: True
+  fold 0: n=3418, prior KL=1.3098, model KL=0.9778, model KL >= 10 votes=0.5009
+  fold 1: n=3418, prior KL=1.2853, model KL=0.9551, model KL >= 10 votes=0.4459
+  fold 2: n=3418, prior KL=1.2746, model KL=0.9113, model KL >= 10 votes=0.4266
+  fold 3: n=3418, prior KL=1.3090, model KL=0.9126, model KL >= 10 votes=0.4973
+  fold 4: n=3417, prior KL=1.2951, model KL=0.9557, model KL >= 10 votes=0.4809
+
+Rows: 17089 from 1950 patients; 5441 rows with >= 10 votes
+Validation accuracy (consensus/majority class): 0.5494
+Validation log loss (hard labels): 1.1859
+CV KL prior:  1.2947
+CV KL model:  0.9425  (fold mean 0.9425 +- 0.0293 sd)
+Gain vs prior: 27.2%
+CV KL on rows with >= 10 votes: prior 0.9121, model 0.4713
+
+On the 2000 EEGs of the --max-train 2000 run: prior 1.2818, model 0.9427, >= 10 votes model 0.4501
+  model KL per fold: 0.9139, 0.9684, 0.9923, 0.8880, 0.9518
+
+On the 5000 EEGs of the --max-train 5000 run: prior 1.2734, model 0.9193, >= 10 votes model 0.4680
+  model KL per fold: 0.9303, 0.9166, 0.9231, 0.8855, 0.9409
 """

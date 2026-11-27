@@ -193,9 +193,9 @@ def build_features(metadata, eeg_folder, is_train=True, bandpass=False):
     return np.vstack(X)
 
 #HGB met baseline instellingen gefit op zachte labels
-def fit_model(X, Y, row_weight=None):
+def fit_model(X, Y, row_weight=None, seed=42):     # seed hier wel 42, enkel aanpassen id error study
     model = HistGradientBoostingClassifier(learning_rate=0.05, max_iter=300, max_leaf_nodes=31,
-                                           l2_regularization=1.0, random_state=42)
+                                           l2_regularization=1.0, random_state=seed)
     Xe, ye, we = expand(X, Y)
 
     # 1 gewicht per trainingsrij. ELke kopie van een rij wordt proportioneel tov aantal stemmen voor die bepaalde klasse
@@ -242,7 +242,7 @@ def mirror_map():
         elif n.startswith("spec_"):
             _, r, rest = n.split("_", 2)
             index.append(position[f"spec_{MIRROR_REGION[r]}_{rest}"]); sign.append(1.0)
-        elif n.startswith("per_"):    
+        elif n.startswith("per_"):     # periodiciteit per regio: LL <-> RL en LP <-> RP
             _, r, rest = n.split("_", 2)
             index.append(position[f"per_{MIRROR_REGION[r]}_{rest}"]); sign.append(1.0)
         else:
@@ -334,6 +334,16 @@ def patient_folds(full_train, n_folds=N_FOLDS):
 
     #Patient land altijd in dezeflde fold, ook elke run geeft dezelfde folds wegens de bouw van de GroupKFold funcit
 
+
+# Error study: willekeurige verdeling van de patienten over de verschilelende folds deze is dan anders per seed
+# Patienten in willekeurige volgorde zetten en dan opdelen in 5 stukken met ongeveer evenveel EEG's
+def random_patient_folds(full_train, seed, n_folds=N_FOLDS):
+    eegs_per_patient = full_train.drop_duplicates(subset="eeg_id")["patient_id"].value_counts()
+    order = np.random.RandomState(seed).permutation(eegs_per_patient.index.to_numpy())
+    cumulative = eegs_per_patient.loc[order].cumsum().to_numpy()
+    fold = np.minimum((cumulative - 1) * n_folds // cumulative[-1], n_folds - 1)
+    return pd.Series(fold, index=order)
+
 def main():
     parser = argparse.ArgumentParser()
     kaggle_paths = [Path("/kaggle/input/competitions/hms-harmful-brain-activity-classification"),   
@@ -349,6 +359,7 @@ def main():
                         help="Multiply the weight of rows with fewer than 10 votes by this factor (0 = leave them out)")
     parser.add_argument("--mirror", action=argparse.BooleanOptionalAction, default=True,
                         help="Add left-right mirrored copies to the training data and average predictions over both")
+    parser.add_argument("--error-seeds", type=int, default=5, help="Number of seeds for the error study (0 = skip)") # Error study, CV herhalen met andere seeds en fouten per klasse bekijken
     parser.add_argument("--submission", action="store_true", default=True, help="Also predict the provided test EEGs")
     args, _ = parser.parse_known_args()
 
@@ -376,7 +387,7 @@ def main():
     X = np.hstack([X, build_spectrogram_features(train, args.data_dir / "train_spectrograms", is_train=True)])
     print(f"Feature matrix: {X.shape}")
 
-    # Extra gelabelde windows, ENKEL VOOR TRAINING want evaluatie gebeurt op eerste window
+    # Extra gelabelde windows, ENKEL VOOR TRAINING want evaluatie gebeurt op eerste window NIET GEBRUIKT IN FINALE MODEL WANT TE LANGE COMPUTATIE TOV DE WINST
     extra, n_windows = select_windows(full_train, train, args.max_win, args.min_spacing)
     print(f"Low-vote factor: {args.low_vote_factor:g} (rows with < {HIGH_VOTES} votes)")  
     print(f"Training windows: {len(train)} first + {len(extra)} extra (max {args.max_win} per EEG, "
@@ -446,6 +457,50 @@ def main():
               f">= 10 votes model {kl_div(soft_targets[ref & hi], oof[ref & hi]):.4f}")
         print("  model KL per fold: " + ", ".join(
             f"{kl_div(soft_targets[ref & (fold == k)], oof[ref & (fold == k)]):.4f}" for k in range(N_FOLDS)))
+
+    # Error study eerste deel: fouten per klasse met rijen >= N_VOTES
+    if args.error_seeds > 0:
+        names = [t.replace("_vote", "") for t in TARGETS]
+        true_major, pred_major = soft_targets[hi].argmax(axis=1), oof[hi].argmax(axis=1)
+        row_kl = np.sum(np.clip(soft_targets[hi], 1e-12, 1) * (np.log(np.clip(soft_targets[hi], 1e-12, 1)) - np.log(oof[hi])), axis=1)
+        print("\nError study, part 1: errors per class (rows with >= 10 votes, grouped by the majority class)")
+        print(f"  {'class':8s} {'rows':>5s} {'mean KL':>8s} {'share of total KL':>18s} {'majority correct':>17s}")
+        for c, name in enumerate(names):
+            m = true_major == c
+            print(f"  {name:8s} {m.sum():5d} {row_kl[m].mean():8.4f} {row_kl[m].sum() / row_kl.sum():18.1%} {(pred_major[m] == c).mean():17.1%}")
+        confusion = np.zeros((len(names), len(names)))
+        np.add.at(confusion, (true_major, pred_major), 1)
+        confusion = 100 * confusion / np.maximum(confusion.sum(axis=1, keepdims=True), 1)   # in % per rij
+        print("  Confusion matrix (rows: majority of the experts, columns: majority of the model, % per row):")
+        print(pd.DataFrame(confusion, index=names, columns=names).round(1).to_string())
+
+    # Error study tweede deel: de volledige CV herhalen met andere seeds, andere willekeurige folds en ander model-seed
+    # ==> zien hoeveel de score verandert door toeval alleen, en of de winst van de stappen groter is dan de toeval
+    if args.error_seeds > 0:
+        print(f"\nError study, part 2: CV repeated with {args.error_seeds} seeds (random patient folds + model seed)")
+        seed_rows = []
+        for seed in range(1, args.error_seeds + 1):
+            folds_s = random_patient_folds(full_train, seed)
+            fold_s = train["patient_id"].map(folds_s).to_numpy()
+            fold_all_s = np.concatenate([fold_s, extra["patient_id"].map(folds_s).to_numpy()])
+            oof_s = np.zeros_like(soft_targets)
+            for k in range(N_FOLDS):
+                if not (fold_s == k).any():      
+                    continue
+                t_all = fold_all_s != k
+                Xt, Yt = X_all[t_all], Y_all[t_all]
+                trusted_votes = n_votes_all[t_all] * trust(n_votes_all[t_all], args.low_vote_factor)
+                wt = window_weights(trusted_votes, n_win_all[t_all], (t_all & is_first).sum())
+                if args.mirror:
+                    Xt, Yt, wt = add_mirrored(Xt, Yt, wt)
+                model_s = fit_model(Xt, Yt, wt, seed=seed)
+                oof_s[fold_s == k] = predict_tta(model_s, X[fold_s == k], args.mirror)
+            seed_rows.append({"seed": seed, "kl_all": kl_div(soft_targets, oof_s), "kl_hi": kl_div(soft_targets[hi], oof_s[hi])})
+            print(f"  seed {seed}: CV KL {seed_rows[-1]['kl_all']:.4f}, >= 10 votes {seed_rows[-1]['kl_hi']:.4f}")
+        seeds = pd.DataFrame(seed_rows)
+        print(f"  Mean +- sd over {len(seeds)} seeds: CV KL {seeds.kl_all.mean():.4f} +- {seeds.kl_all.std():.4f}, "
+              f">= 10 votes {seeds.kl_hi.mean():.4f} +- {seeds.kl_hi.std():.4f} "
+              f"(range {seeds.kl_hi.min():.4f} - {seeds.kl_hi.max():.4f})")
 
     if args.submission:
         print("Refitting on all selected training recordings...")
